@@ -1,0 +1,8 @@
+- Prefers plans to be split into editable Markdown phases/documents (e.g. rules, flows, schema, design, execution) and kept synchronized with implementation changes so each section remains independently reviewable and up to date. Confidence: 0.95
+- Prefers project planning files to be stored inside the project directory rather than a global plans folder. Confidence: 0.9
+- Prefers unresolved planning questions to live only in a dedicated open-questions document; once answered, move decisions into the authoritative requirements/flow docs and remove resolved questions, avoiding duplicated questions across documents. Confidence: 0.98
+- Prefers UI text and alerts to be centralized in an editable language/messages file, rather than hardcoded throughout components, so wording and translations can be changed in one place. Confidence: 0.95
+- Once the planning docs are considered final enough, prefers the assistant to stop iterating on reviews and execute the plan to build the project, rather than prolonging review cycles. Confidence: 0.75
+- Prefers numeric inputs to remain genuinely empty while being edited/cleared, with a default display value of `0` rather than coercing an empty field to zero immediately. Confidence: 0.9
+- For interactive games, prefers lightweight UI/library choices that avoid compromising gameplay performance. Confidence: 0.9
+- Expects the agent to stop and diagnose a failed/no-op tool call instead of repeating it, and to explain plainly when the requested work has not been performed. Confidence: 0.9
