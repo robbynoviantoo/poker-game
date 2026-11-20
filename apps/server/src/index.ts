@@ -41,9 +41,15 @@ const app = new Elysia()
           return
         }
         if (message.type === 'reconnect') {
-          const room = rooms.get(String(payload.joinCode ?? ''))
           const playerId = String(payload.playerId ?? '')
-          room.reconnect(playerId, String(payload.reconnectToken ?? ''), ws)
+          let room
+          try {
+            room = rooms.get(String(payload.joinCode ?? ''))
+            room.reconnect(playerId, String(payload.reconnectToken ?? ''), ws)
+          } catch {
+            // room gone / player unknown / bad token: client must drop its saved session
+            throw new RoomJoinError('SESSION_INVALID', 'Saved session is no longer valid')
+          }
           connections.set(ws.id, { playerId, joinCode: room.joinCode })
           ws.send(JSON.stringify({ type: 'reconnected', payload: { playerId, joinCode: room.joinCode } }))
           return

@@ -55,10 +55,11 @@ export default function App() {
 
   useEffect(() => {
     const requestedRoom = new URLSearchParams(window.location.search).get('room')?.trim() ?? ''
-    const saved = readSession()
-    if (requestedRoom || !saved) return
-    setInviteRoomCode(saved.room)
-    setJoinCode(saved.room)
+    const code = requestedRoom || readSession()?.room
+    if (!code) return
+    // invite link (?room=) or saved session: open the join view for that room
+    setInviteRoomCode(code)
+    setJoinCode(code)
     setMode('rooms')
   }, [])
 
@@ -98,7 +99,13 @@ export default function App() {
         setLeaderboard(message.payload ?? [])
       } else if (message.type === 'actionRejected') {
         const code = message.payload?.code
-        setError(code === 'ROOM_FULL' ? text.errors.roomFull : code === 'ROOM_UNAVAILABLE' ? text.errors.roomUnavailable : code === 'SESSION_INVALID' ? (clearSession(), text.errors.roomUnavailable) : message.payload?.message ?? text.errors.actionRejected)
+        if (code === 'SESSION_INVALID') {
+          // saved room no longer exists: silently drop it (keep the invite prompt only if the URL asks for it)
+          clearSession()
+          if (!new URLSearchParams(window.location.search).get('room')?.trim()) { setInviteRoomCode(''); setJoinCode('') }
+          return
+        }
+        setError(code === 'ROOM_FULL' ? text.errors.roomFull : code === 'ROOM_UNAVAILABLE' ? text.errors.roomUnavailable : message.payload?.message ?? text.errors.actionRejected)
       } else if (message.type === 'roomClosed') {
         clearSession()
         setRoom(null)
