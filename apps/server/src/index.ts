@@ -1,16 +1,92 @@
 import { join, resolve } from 'node:path'
 import { Elysia } from 'elysia'
 import { RoomJoinError, RoomManager, type ClientMessage } from './rooms.ts'
+import { SoundboardStore } from './soundboard.ts'
 
 const rooms = new RoomManager()
+const soundboard = new SoundboardStore()
 type Connection = { playerId: string; joinCode: string }
 const connections = new Map<string, Connection>()
+const activeSockets = new Set<{ send(message: string): unknown }>()
 const webDist = resolve(import.meta.dir, '../../web/dist')
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type'
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...corsHeaders }
+  })
+}
+
+function broadcastSoundboardList(): void {
+  const payload = JSON.stringify({ type: 'soundboardUpdated', payload: soundboard.list() })
+  for (const ws of activeSockets) {
+    try { ws.send(payload) } catch { /* ignore closed socket */ }
+  }
+}
+
 const app = new Elysia()
   .get('/health', () => ({ ok: true }))
+  .options('/api/soundboard/*', () => new Response(null, { status: 204, headers: corsHeaders }))
+  .options('/api/soundboard', () => new Response(null, { status: 204, headers: corsHeaders }))
+  .get('/api/soundboard', () => jsonResponse(soundboard.list()))
+  .post('/api/soundboard', async ({ request }) => {
+    try {
+      const body = await request.json() as { name?: unknown; mimeType?: unknown; durationSeconds?: unknown; volumePercent?: unknown; dataBase64?: unknown }
+      const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : ''
+      const rawBytes = Buffer.from(dataBase64, 'base64')
+      const clip = soundboard.add({
+        name: String(body.name ?? ''),
+        mimeType: String(body.mimeType ?? ''),
+        durationSeconds: Number(body.durationSeconds ?? 0),
+        volumePercent: body.volumePercent !== undefined ? Number(body.volumePercent) : undefined,
+        data: new Uint8Array(rawBytes)
+      })
+      broadcastSoundboardList()
+      return jsonResponse(clip, 201)
+    } catch (error) {
+      return jsonResponse({ message: error instanceof Error ? error.message : 'Upload gagal' }, 400)
+    }
+  })
+  .patch('/api/soundboard/:id', async ({ params, request }) => {
+    try {
+      const body = await request.json() as { volumePercent?: unknown }
+      const updated = soundboard.updateVolume(params.id, Number(body.volumePercent ?? 100))
+      if (!updated) return jsonResponse({ message: 'Soundboard tidak ditemukan' }, 404)
+      broadcastSoundboardList()
+      return jsonResponse(updated)
+    } catch (error) {
+      return jsonResponse({ message: error instanceof Error ? error.message : 'Gagal memperbarui volume' }, 400)
+    }
+  })
+  .get('/api/soundboard/:id/audio', ({ params }) => {
+    const clip = soundboard.get(params.id)
+    if (!clip) return new Response('Not found', { status: 404, headers: corsHeaders })
+    const body = new Uint8Array(clip.data).buffer
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': clip.mimeType,
+        'Cache-Control': 'public, max-age=3600',
+        ...corsHeaders
+      }
+    })
+  })
+  .delete('/api/soundboard/:id', ({ params }) => {
+    const removed = soundboard.remove(params.id)
+    if (!removed) return jsonResponse({ message: 'Soundboard tidak ditemukan' }, 404)
+    broadcastSoundboardList()
+    return jsonResponse({ ok: true })
+  })
   .ws('/ws', {
     open(ws) {
       connections.set(ws.id, { playerId: '', joinCode: '' })
+      activeSockets.add(ws)
     },
     message(ws, rawMessage) {
       try {
@@ -21,9 +97,10 @@ const app = new Elysia()
           return
         }
         if (message.type === 'createRoom') {
+          const parsedSeatCount = Number(payload.seatCount)
           const result = rooms.createRoom(String(payload.playerName ?? 'Host'), {
             deckCount: Number(payload.deckCount ?? 1),
-            seatCount: Number(payload.seatCount ?? 4),
+            seatCount: Number.isFinite(parsedSeatCount) && parsedSeatCount > 0 ? parsedSeatCount : 50,
             idleTimeoutSeconds: Number(payload.idleTimeoutSeconds ?? 10),
             loseOnLastCardTwo: payload.loseOnLastCardTwo !== false
           })
@@ -68,6 +145,7 @@ const app = new Elysia()
       }
     },
     close(ws) {
+      activeSockets.delete(ws)
       const connection = connections.get(ws.id)
       if (connection?.playerId && connection.joinCode) {
         try { rooms.get(connection.joinCode).detach(connection.playerId) } catch { /* connection already gone */ }

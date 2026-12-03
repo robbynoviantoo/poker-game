@@ -4,7 +4,7 @@ export type Suit = (typeof SUITS)[number]
 export const RANKS = ['2', 'A', 'K', 'Q', 'J', '10', '9', '8', '7', '6', '5', '4', '3'] as const
 export type Rank = (typeof RANKS)[number]
 
-export type CombinationType = 'single' | 'double' | 'triple' | 'run' | 'bomb'
+export type CombinationType = 'single' | 'double' | 'triple' | 'four' | 'run' | 'bomb'
 
 export interface Card {
   id: string
@@ -27,6 +27,8 @@ export interface PlayRecord {
   cards: Card[]
   combination: Combination
   playedAt: number
+  autoContinue?: boolean
+  bombedPlayerId?: string
 }
 
 export interface RoomSettings {
@@ -59,12 +61,13 @@ export interface PlayerSnapshot {
 
 export interface RoundSnapshot {
   roundNumber: number
-  phase: 'dealing' | 'playing' | 'inheritance' | 'complete'
+  phase: 'dealing' | 'playing' | 'inheritance' | 'bombWindow' | 'complete'
   activePlayerId: string | null
   openingPlayerId: string | null
   leadPlayerId: string | null
   turnMode: 'lead' | 'respond' | null
   lastPlay: PlayRecord | null
+  playHistory: PlayRecord[]
   finishedOrder: string[]
   autoWinnerIds: string[]
   loserPlayerId: string | null
@@ -72,6 +75,9 @@ export interface RoundSnapshot {
   discardedCards: Card[]
   turnDeadline: number | null
   inheritanceDeadline: number | null
+  inheritanceSubmittedIds?: string[]
+  inheritancePassedIds?: string[]
+  bombWindowDeadline: number | null
   winnerReason: string | null
 }
 
@@ -91,5 +97,6 @@ export interface PrivateRoomState {
   playerId: string
   seatCode: string
   hand: Card[]
+  submittedInheritanceCards?: Card[]
   reconnectToken: string
 }

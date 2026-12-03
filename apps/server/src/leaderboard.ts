@@ -59,7 +59,10 @@ export class LeaderboardStore {
     const placements = new Map<string, { placement: number; reason: string; points: number }>()
     round.autoWinnerIds.forEach((playerId, index) => placements.set(playerId, { placement: index + 1, reason: 'auto-win', points: 3 }))
     round.finishedOrder.forEach((playerId, index) => placements.set(playerId, { placement: round.autoWinnerIds.length + index + 1, reason: 'finished', points: 2 }))
-    if (round.loserPlayerId) placements.set(round.loserPlayerId, { placement: players.length, reason: 'last-player', points: 0 })
+    if (round.loserPlayerId) {
+      const loseReason = round.winnerReason === 'bombed' || round.winnerReason === 'last-card-two' ? round.winnerReason : 'last-player'
+      placements.set(round.loserPlayerId, { placement: players.length, reason: loseReason, points: 0 })
+    }
 
     const insert = this.database.prepare(`
       INSERT OR REPLACE INTO round_results

@@ -3,12 +3,14 @@ import {
   dealCards,
   discardThrees,
   evaluateCombination,
+  hasBomb,
   hasPlayableCards,
   makeDeck,
   nextPlayer,
   shuffle,
   type Card,
   type Combination,
+  type PlayRecord,
   type RoomListItem,
   type PlayerSnapshot,
   type PrivateRoomState,
@@ -37,6 +39,8 @@ interface Player {
 interface InternalRound extends RoundSnapshot {
   hands: Map<string, Card[]>
   playersOrder: string[]
+  inheritanceSubmissions: Map<string, { cards: Card[]; combination: Combination; playedAt: number }>
+  inheritancePassedIds: string[]
 }
 
 export interface ClientMessage {
@@ -60,6 +64,7 @@ export class Room {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   private turnTimer: ReturnType<typeof setTimeout> | null = null
   private inheritanceTimer: ReturnType<typeof setTimeout> | null = null
+  private bombWindowTimer: ReturnType<typeof setTimeout> | null = null
   private round: InternalRound | null = null
   private status: PublicRoomState['status'] = 'lobby'
   private roundNumber = 0
@@ -105,6 +110,9 @@ export class Room {
     if (player.reconnectToken !== token) throw new RoomJoinError('SESSION_INVALID', 'Saved player session is invalid')
     player.online = true
     player.socket = socket
+    if (this.status === 'betweenRounds') {
+      this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() })
+    }
     this.broadcast()
   }
 
@@ -128,10 +136,105 @@ export class Room {
     this.broadcast()
   }
 
+  kickPlayer(playerId: string, targetPlayerId: string): void {
+    this.requireHost(playerId)
+    if (!targetPlayerId || targetPlayerId === playerId) throw new Error('Cannot kick the room host')
+    const target = this.requirePlayer(targetPlayerId)
+    this.sendTo(targetPlayerId, {
+      type: 'playerKicked',
+      payload: { playerId: targetPlayerId, displayName: target.displayName }
+    })
+
+    const round = this.round
+    const wasActiveTurn = Boolean(this.status === 'inRound' && round?.activePlayerId === targetPlayerId)
+    if (this.status === 'inRound' && round && this.players.size > 2) {
+      if (round.phase === 'playing' && wasActiveTurn) {
+        this.skipCurrentPlayer()
+      } else if (round.phase === 'playing' && round.turnMode === 'respond' && round.lastPlay && round.leadPlayerId !== targetPlayerId) {
+        const respondersLeft = this.playersInRound().filter((p) => p.playerId !== round.leadPlayerId && p.playerId !== targetPlayerId)
+        const passedLeft = respondersLeft.filter((p) => round.passedPlayerIds.includes(p.playerId))
+        if (respondersLeft.length > 0 && passedLeft.length >= respondersLeft.length) {
+          const leadPlayerId = round.leadPlayerId
+          round.lastPlay = null
+          round.passedPlayerIds = []
+          const leadPlayer = leadPlayerId ? this.players.get(leadPlayerId) : undefined
+          round.activePlayerId = leadPlayer && leadPlayer.roundStatus === 'active' && hasPlayableCards(leadPlayer.hand)
+            ? leadPlayerId
+            : leadPlayerId ? this.nextEligible(leadPlayerId) : this.firstActive(round.playersOrder)
+          round.turnMode = 'lead'
+        }
+      }
+    }
+
+    target.socket = undefined
+    this.players.delete(targetPlayerId)
+
+    if (round) {
+      round.hands.delete(targetPlayerId)
+      round.inheritanceSubmissions.delete(targetPlayerId)
+      round.playersOrder = round.playersOrder.filter((id) => id !== targetPlayerId)
+      round.passedPlayerIds = round.passedPlayerIds.filter((id) => id !== targetPlayerId)
+      round.inheritancePassedIds = round.inheritancePassedIds.filter((id) => id !== targetPlayerId)
+      round.finishedOrder = round.finishedOrder.filter((id) => id !== targetPlayerId)
+      round.autoWinnerIds = round.autoWinnerIds.filter((id) => id !== targetPlayerId)
+      if (round.leadPlayerId === targetPlayerId) round.leadPlayerId = null
+      if (round.loserPlayerId === targetPlayerId) round.loserPlayerId = null
+    }
+
+    if (this.status === 'inRound') {
+      if (this.players.size < 2) {
+        this.clearTimers()
+        this.round = null
+        this.status = 'lobby'
+        for (const remaining of this.players.values()) {
+          remaining.hand = []
+          remaining.roundStatus = 'waiting'
+        }
+      } else {
+        this.finishIfNeeded()
+        if (this.status === 'inRound' && round) {
+          if (round.phase === 'inheritance' && this.allInheritancePlayersResponded()) {
+            this.resolveInheritance()
+            return
+          }
+          if (round.phase === 'playing' && (!round.activePlayerId || !this.players.has(round.activePlayerId))) {
+            round.activePlayerId = this.firstActive(round.playersOrder)
+            round.turnMode = 'lead'
+          }
+          if (wasActiveTurn || (round.phase === 'playing' && round.activePlayerId)) {
+            this.scheduleTurn()
+          }
+        }
+      }
+    }
+
+    this.broadcast({ type: 'playerRemoved', payload: { playerId: targetPlayerId, displayName: target.displayName } })
+  }
+
   startRound(playerId: string): void {
     if (this.status === 'inRound') throw new Error('Round already running')
     if (this.roundNumber > 0 && playerId !== this.hostPlayerId && playerId !== this.round?.loserPlayerId) {
       throw new Error('Only the loser or host can start the next round')
+    }
+    this.beginRound()
+  }
+
+  restartRound(playerId: string): void {
+    this.requireHost(playerId)
+    const eligible = [...this.players.values()].filter((player) => player.online)
+    if (eligible.length < 2) throw new Error('At least two online players are required')
+    this.clearTimers()
+    this.beginRound()
+  }
+
+  private beginRound(): void {
+    if (this.roundNumber > 0) {
+      const shuffledPlayers = shuffle([...this.players.values()])
+      this.players.clear()
+      shuffledPlayers.forEach((player, index) => {
+        player.seatCode = String(index + 1).padStart(2, '0')
+        this.players.set(player.playerId, player)
+      })
     }
     const eligible = [...this.players.values()].filter((player) => player.online)
     if (eligible.length < 2) throw new Error('At least two online players are required')
@@ -156,6 +259,7 @@ export class Room {
       leadPlayerId: null,
       turnMode: 'lead',
       lastPlay: null,
+      playHistory: [],
       finishedOrder: [],
       autoWinnerIds,
       loserPlayerId: null,
@@ -163,9 +267,12 @@ export class Room {
       discardedCards: [],
       turnDeadline: null,
       inheritanceDeadline: null,
+      bombWindowDeadline: null,
       winnerReason: autoWinnerIds.length ? 'three-card-auto-win' : null,
       hands,
-      playersOrder
+      playersOrder,
+      inheritanceSubmissions: new Map(),
+      inheritancePassedIds: []
     }
     this.status = 'inRound'
     this.finishIfNeeded()
@@ -175,47 +282,204 @@ export class Room {
 
   play(playerId: string, cardIds: string[]): void {
     const round = this.requireRound()
-    if (round.activePlayerId !== playerId) throw new Error('Not your turn')
     const player = this.requirePlayer(playerId)
+    const inBombWindow = round.phase === 'bombWindow'
+    const inInheritance = round.phase === 'inheritance'
+    if (inBombWindow) {
+      if (playerId === round.leadPlayerId || !player.online || player.roundStatus !== 'active' || !hasPlayableCards(player.hand)) {
+        throw new Error('Not your turn')
+      }
+    } else if (inInheritance) {
+      if (playerId === round.leadPlayerId || !player.online || player.roundStatus !== 'active' || !hasPlayableCards(player.hand)) {
+        throw new Error('Not eligible for warisan')
+      }
+      if (round.inheritanceSubmissions.has(playerId)) {
+        throw new Error('Anda sudah setor kartu untuk warisan')
+      }
+    } else if (round.activePlayerId !== playerId) {
+      throw new Error('Not your turn')
+    }
     const cards = cardIds.map((id) => player.hand.find((card) => card.id === id)).filter((card): card is Card => Boolean(card))
     if (cards.length !== cardIds.length) throw new Error('Card does not belong to player')
     if (cards.some((card) => card.playable === false)) throw new Error('Card is locked')
-    const combination = evaluateCombination(cards)
+    const combination = evaluateCombination(cards, round.lastPlay?.combination ?? null)
     if (!combination || !canBeat(round.lastPlay?.combination ?? null, combination)) throw new Error('Invalid or weaker combination')
-    if (round.phase === 'inheritance') {
-      round.phase = 'playing'
-      round.inheritanceDeadline = null
-      if (this.inheritanceTimer) {
-        clearTimeout(this.inheritanceTimer)
-        this.inheritanceTimer = null
+    if (inBombWindow && !combination.isBomb) throw new Error('Only a bomb can beat 2')
+
+    if (inInheritance) {
+      if (combination.isBomb) throw new Error('Invalid or weaker combination')
+      round.inheritanceSubmissions.set(playerId, { cards, combination, playedAt: Date.now() })
+      round.inheritancePassedIds = round.inheritancePassedIds.filter((id) => id !== playerId)
+      if (this.allInheritancePlayersResponded()) {
+        this.resolveInheritance()
+      } else {
+        this.broadcast()
       }
+      return
     }
     player.hand = player.hand.filter((card) => !cardIds.includes(card.id))
     round.hands.set(playerId, player.hand)
-    round.lastPlay = { playerId, cards, combination, playedAt: Date.now() }
-    round.leadPlayerId = playerId
-    round.turnMode = 'respond'
-    round.passedPlayerIds = []
+
+    if (combination.isBomb) {
+      const bombedPlayerId = round.leadPlayerId ?? round.lastPlay?.playerId ?? null
+      const playRecord: PlayRecord = {
+        playerId,
+        cards,
+        combination,
+        playedAt: Date.now(),
+        bombedPlayerId: bombedPlayerId ?? undefined
+      }
+      round.playHistory.push(playRecord)
+      round.lastPlay = playRecord
+      round.passedPlayerIds = []
+
+      if (bombedPlayerId) {
+        round.finishedOrder = round.finishedOrder.filter((id) => id !== bombedPlayerId)
+        const bombedPlayer = this.players.get(bombedPlayerId)
+        if (bombedPlayer) bombedPlayer.roundStatus = 'lost'
+        round.loserPlayerId = bombedPlayerId
+      }
+
+      if (playerId !== bombedPlayerId && player.roundStatus === 'active') {
+        player.roundStatus = 'finished'
+        if (!round.finishedOrder.includes(playerId)) round.finishedOrder.push(playerId)
+      }
+      for (const other of this.players.values()) {
+        if (other.playerId !== bombedPlayerId && other.roundStatus === 'active') {
+          other.roundStatus = 'finished'
+          if (!round.finishedOrder.includes(other.playerId)) round.finishedOrder.push(other.playerId)
+        }
+      }
+
+      round.winnerReason = 'bombed'
+      this.completeRound()
+      return
+    }
+
+    const lostOnLastTwo = !hasPlayableCards(player.hand) && combination.type === 'single' && combination.highRank === '2' && this.settings.loseOnLastCardTwo
     if (!hasPlayableCards(player.hand)) {
-      player.roundStatus = 'finished'
-      if (combination.type === 'single' && combination.highRank === '2' && this.settings.loseOnLastCardTwo) {
+      if (lostOnLastTwo) {
         player.roundStatus = 'lost'
         round.loserPlayerId = playerId
+        round.winnerReason = 'last-card-two'
       } else {
+        player.roundStatus = 'finished'
         round.finishedOrder.push(playerId)
       }
-      round.phase = 'inheritance'
-      round.inheritanceDeadline = Date.now() + 5000
-      this.scheduleInheritance()
     }
-    round.activePlayerId = this.nextEligible(playerId)
+
+    const opensBombWindow = combination.type === 'single' && combination.highRank === '2' && !lostOnLastTwo
+    const autoContinue = combination.highRank === '2' && !opensBombWindow
+    const playRecord: PlayRecord = {
+      playerId,
+      cards,
+      combination,
+      playedAt: Date.now(),
+      autoContinue
+    }
+    round.playHistory.push(playRecord)
+
+    if (opensBombWindow) {
+      // Hold single 2 for a fixed 5s bomb window regardless of whether opponents hold a bomb (prevents leaking hand info)
+      round.lastPlay = playRecord
+      round.leadPlayerId = playerId
+      round.turnMode = 'respond'
+      round.passedPlayerIds = []
+      round.phase = 'bombWindow'
+      round.activePlayerId = null
+      round.turnDeadline = null
+      round.inheritanceDeadline = null
+      if (this.turnTimer) {
+        clearTimeout(this.turnTimer)
+        this.turnTimer = null
+      }
+      round.bombWindowDeadline = Date.now() + 5000
+      this.scheduleBombWindow(playerId)
+      this.broadcast()
+      return
+    }
+
+    if (autoContinue) {
+      // Double/triple 2 or last-card-2 loss: cannot be bombed, so continue immediately in lead mode
+      round.lastPlay = null
+      round.leadPlayerId = null
+      round.turnMode = 'lead'
+      round.passedPlayerIds = []
+      round.phase = 'playing'
+      round.inheritanceDeadline = null
+      round.bombWindowDeadline = null
+      round.activePlayerId = player.roundStatus === 'active' && hasPlayableCards(player.hand)
+        ? playerId
+        : this.nextEligible(playerId)
+    } else {
+      round.lastPlay = playRecord
+      round.leadPlayerId = playerId
+      round.turnMode = 'respond'
+      round.passedPlayerIds = []
+      if (!hasPlayableCards(player.hand) && this.activePlayers().length > 1) {
+        round.phase = 'inheritance'
+        round.activePlayerId = null
+        round.turnDeadline = null
+        if (this.turnTimer) {
+          clearTimeout(this.turnTimer)
+          this.turnTimer = null
+        }
+        round.inheritanceSubmissions.clear()
+        round.inheritancePassedIds = []
+        round.inheritanceDeadline = Date.now() + 10000
+        this.scheduleInheritance()
+      } else {
+        round.activePlayerId = this.nextEligible(playerId)
+      }
+    }
+
     this.scheduleTurn()
     this.finishIfNeeded()
     this.broadcast()
   }
 
+  claimBomb(playerId: string): void {
+    const round = this.requireRound()
+    if (round.phase !== 'bombWindow') throw new Error('Bomb window is closed')
+    const player = this.requirePlayer(playerId)
+    if (playerId === round.leadPlayerId || !player.online || player.roundStatus !== 'active' || !hasPlayableCards(player.hand)) {
+      throw new Error('Not eligible to bomb')
+    }
+    if (!hasBomb(player.hand)) throw new Error('You do not have a bomb')
+
+    if (this.bombWindowTimer) {
+      clearTimeout(this.bombWindowTimer)
+      this.bombWindowTimer = null
+    }
+    round.phase = 'playing'
+    round.bombWindowDeadline = null
+    round.activePlayerId = playerId
+    round.turnMode = 'respond'
+    this.scheduleTurn(20)
+    this.broadcast()
+  }
+
   pass(playerId: string): void {
     const round = this.requireRound()
+    if (round.phase === 'bombWindow') throw new Error('Waiting for bomb window')
+    if (round.phase === 'inheritance') {
+      const player = this.requirePlayer(playerId)
+      if (playerId === round.leadPlayerId || !player.online || player.roundStatus !== 'active' || !hasPlayableCards(player.hand)) {
+        throw new Error('Not eligible for warisan')
+      }
+      if (round.inheritanceSubmissions.has(playerId)) {
+        throw new Error('Anda sudah setor kartu untuk warisan')
+      }
+      if (!round.inheritancePassedIds.includes(playerId)) {
+        round.inheritancePassedIds.push(playerId)
+      }
+      if (this.allInheritancePlayersResponded()) {
+        this.resolveInheritance()
+      } else {
+        this.broadcast()
+      }
+      return
+    }
     if (round.activePlayerId !== playerId) throw new Error('Not your turn')
     if (!round.lastPlay) throw new Error('Cannot pass before the first play')
     this.passCurrentPlayer(playerId)
@@ -230,11 +494,20 @@ export class Room {
     round.passedPlayerIds.push(playerId)
     const responders = this.playersInRound().filter((player) => player.playerId !== round.leadPlayerId)
     const passedResponders = responders.filter((player) => round.passedPlayerIds.includes(player.playerId))
-    if (passedResponders.length >= responders.length) {
+    if (round.lastPlay?.combination.highRank === '2' || passedResponders.length >= responders.length) {
+      if (round.phase === 'inheritance') {
+        round.phase = 'playing'
+        round.inheritanceDeadline = null
+        if (this.inheritanceTimer) {
+          clearTimeout(this.inheritanceTimer)
+          this.inheritanceTimer = null
+        }
+      }
       const leadPlayerId = round.leadPlayerId
       round.lastPlay = null
       round.passedPlayerIds = []
-      if (leadPlayerId && this.requirePlayer(leadPlayerId).roundStatus === 'active' && hasPlayableCards(this.requirePlayer(leadPlayerId).hand)) {
+      const leadPlayer = leadPlayerId ? this.players.get(leadPlayerId) : undefined
+      if (leadPlayer && leadPlayer.roundStatus === 'active' && hasPlayableCards(leadPlayer.hand)) {
         round.activePlayerId = leadPlayerId
         round.turnMode = 'lead'
       } else {
@@ -301,9 +574,14 @@ export class Room {
     switch (message.type) {
       case 'renameRoom': this.rename(playerId, String(payload.name ?? '')); break
       case 'startRound': this.startRound(playerId); break
+      case 'restartRound': this.restartRound(playerId); break
       case 'playCards': this.play(playerId, Array.isArray(payload.cardIds) ? payload.cardIds.map(String) : []); break
+      case 'claimBomb': this.claimBomb(playerId); break
       case 'pass': this.pass(playerId); break
       case 'getRoomLeaderboard': this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() }); break
+      case 'sendEmote': this.sendEmote(playerId, String(payload.emote ?? '')); break
+      case 'playSoundboard': this.playSoundboard(playerId, String(payload.clipId ?? ''), String(payload.clipName ?? '')); break
+      case 'kickPlayer': this.kickPlayer(playerId, String(payload.targetPlayerId ?? '')); break
       case 'closeRoom': this.close(playerId); break
       default: throw new Error(`Unknown action: ${message.type}`)
     }
@@ -313,53 +591,179 @@ export class Room {
     const round = this.round
     if (!round) return
     const active = this.activePlayers()
-    if (round.phase === 'inheritance') return
+    if (round.phase === 'bombWindow' || (round.phase === 'inheritance' && active.length > 1)) return
     if (active.length <= 1) {
-      const loser = active[0]
-      if (loser) {
-        loser.roundStatus = 'lost'
-        round.loserPlayerId = loser.playerId
+      const remaining = active[0]
+      if (remaining) {
+        if (round.loserPlayerId) {
+          remaining.roundStatus = 'finished'
+          round.finishedOrder.push(remaining.playerId)
+        } else {
+          remaining.roundStatus = 'lost'
+          round.loserPlayerId = remaining.playerId
+        }
       }
-      round.phase = 'complete'
-      this.status = 'betweenRounds'
-      round.turnDeadline = null
-      round.inheritanceDeadline = null
-      round.turnMode = null
-      this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), [...this.players.values()])
+      this.completeRound()
+    }
+  }
+
+  private completeRound(): void {
+    const round = this.round
+    if (!round) return
+    this.clearTimers()
+    round.phase = 'complete'
+    this.status = 'betweenRounds'
+    round.activePlayerId = null
+    round.turnDeadline = null
+    round.inheritanceDeadline = null
+    round.bombWindowDeadline = null
+    round.turnMode = null
+    this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), [...this.players.values()])
+    this.broadcast({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
+  }
+
+  private scheduleBombWindow(sourcePlayerId: string): void {
+    if (this.bombWindowTimer) clearTimeout(this.bombWindowTimer)
+    this.bombWindowTimer = setTimeout(() => {
+      this.bombWindowTimer = null
+      const round = this.round
+      if (!round || round.phase !== 'bombWindow') return
+      round.phase = 'playing'
+      round.bombWindowDeadline = null
+      round.lastPlay = null
+      round.leadPlayerId = null
+      round.passedPlayerIds = []
+      round.turnMode = 'lead'
+      const source = this.players.get(sourcePlayerId)
+      round.activePlayerId =
+        source?.online && source.roundStatus === 'active' && hasPlayableCards(source.hand)
+          ? sourcePlayerId
+          : this.nextEligible(sourcePlayerId) ?? this.firstActive(round.playersOrder)
+      this.finishIfNeeded()
+      if (this.status === 'inRound') {
+        this.scheduleTurn()
+        this.broadcast()
+      }
+    }, 5000)
+  }
+
+  private eligibleInheritancePlayers(): Player[] {
+    const round = this.round
+    if (!round) return []
+    return [...this.players.values()].filter((player) =>
+      player.online && player.roundStatus === 'active' && hasPlayableCards(player.hand) && player.playerId !== round.leadPlayerId
+    )
+  }
+
+  private allInheritancePlayersResponded(): boolean {
+    const round = this.round
+    if (!round) return false
+    const eligible = this.eligibleInheritancePlayers()
+    return eligible.every((player) =>
+      round.inheritanceSubmissions.has(player.playerId) || round.inheritancePassedIds.includes(player.playerId)
+    )
+  }
+
+  private resolveInheritance(): void {
+    if (this.inheritanceTimer) {
+      clearTimeout(this.inheritanceTimer)
+      this.inheritanceTimer = null
+    }
+    const round = this.round
+    if (!round || round.phase !== 'inheritance') return
+
+    const leadSourceId = round.leadPlayerId ?? round.lastPlay?.playerId ?? round.playersOrder[0]
+    const submissions = [...round.inheritanceSubmissions.entries()]
+      .filter(([playerId]) => {
+        const player = this.players.get(playerId)
+        return Boolean(player && player.roundStatus === 'active' && hasPlayableCards(player.hand))
+      })
+      .map(([playerId, data]) => ({ playerId, ...data }))
+
+    round.inheritanceSubmissions.clear()
+    round.inheritancePassedIds = []
+    round.inheritanceDeadline = null
+    round.phase = 'playing'
+
+    if (submissions.length > 0) {
+      submissions.sort((left, right) => left.playedAt - right.playedAt)
+      let winner = submissions[0]
+      for (const candidate of submissions.slice(1)) {
+        if (canBeat(winner.combination, candidate.combination)) {
+          winner = candidate
+        }
+      }
+
+      const winnerPlayer = this.requirePlayer(winner.playerId)
+      const playedIds = new Set(winner.cards.map((card) => card.id))
+      winnerPlayer.hand = winnerPlayer.hand.filter((card) => !playedIds.has(card.id))
+      round.hands.set(winner.playerId, winnerPlayer.hand)
+
+      const winRecord: PlayRecord = {
+        playerId: winner.playerId,
+        cards: winner.cards,
+        combination: winner.combination,
+        playedAt: Date.now()
+      }
+      round.playHistory.push(winRecord)
+
+      if (!hasPlayableCards(winnerPlayer.hand)) {
+        const lostOnLastTwo = winner.combination.type === 'single' && winner.combination.highRank === '2' && this.settings.loseOnLastCardTwo
+        if (lostOnLastTwo) {
+          winnerPlayer.roundStatus = 'lost'
+          round.loserPlayerId = winner.playerId
+          round.winnerReason = 'last-card-two'
+        } else {
+          winnerPlayer.roundStatus = 'finished'
+          round.finishedOrder.push(winner.playerId)
+        }
+      }
+
+      round.lastPlay = null
+      round.leadPlayerId = null
+      round.passedPlayerIds = []
+      round.turnMode = 'lead'
+      round.activePlayerId = winnerPlayer.roundStatus === 'active' && hasPlayableCards(winnerPlayer.hand)
+        ? winner.playerId
+        : this.nextEligible(winner.playerId) ?? this.firstActive(round.playersOrder)
+    } else {
+      round.lastPlay = null
+      round.leadPlayerId = null
+      round.passedPlayerIds = []
+      round.turnMode = 'lead'
+      round.activePlayerId = this.nextEligible(leadSourceId) ?? this.firstActive(round.playersOrder)
+    }
+
+    this.finishIfNeeded()
+    if (this.status === 'inRound') {
+      this.scheduleTurn()
       this.broadcast()
     }
   }
 
   private scheduleInheritance(): void {
     if (this.inheritanceTimer) clearTimeout(this.inheritanceTimer)
-    const sourcePlayerId = this.round?.lastPlay?.playerId
     this.inheritanceTimer = setTimeout(() => {
       this.inheritanceTimer = null
-      if (!this.round || this.round.phase !== 'inheritance') return
-      this.round.phase = 'playing'
-      this.round.inheritanceDeadline = null
-      this.round.lastPlay = null
-      this.round.turnMode = 'lead'
-      this.round.activePlayerId = this.nextEligible(sourcePlayerId ?? this.round.playersOrder[0])
-      if (!this.round.activePlayerId && this.activePlayers().length) this.round.activePlayerId = this.firstActive(this.round.playersOrder)
-      this.finishIfNeeded()
-      this.scheduleTurn()
-      this.broadcast()
-    }, 5000)
+      this.resolveInheritance()
+    }, 10000)
   }
 
-  private scheduleTurn(): void {
+  private scheduleTurn(durationSeconds = this.settings.idleTimeoutSeconds): void {
     if (this.turnTimer) clearTimeout(this.turnTimer)
     if (!this.round || !this.round.activePlayerId || this.round.phase !== 'playing') return
-    this.round.turnDeadline = Date.now() + this.settings.idleTimeoutSeconds * 1000
+    const waitMs = Math.max(1, durationSeconds) * 1000
+    this.round.turnDeadline = Date.now() + waitMs
     this.turnTimer = setTimeout(() => {
       this.turnTimer = null
       if (!this.round || !this.round.activePlayerId || this.round.phase !== 'playing') return
       this.skipCurrentPlayer()
-      this.broadcast({ type: 'turnTimeout' })
       this.finishIfNeeded()
-      this.scheduleTurn()
-    }, this.settings.idleTimeoutSeconds * 1000)
+      if (this.status === 'inRound') {
+        this.scheduleTurn()
+        this.broadcast({ type: 'turnTimeout' })
+      }
+    }, waitMs)
   }
 
   private nextEligible(currentId: string): string | null {
@@ -421,8 +825,11 @@ export class Room {
   }
 
   private toRoundSnapshot(): RoundSnapshot {
-    const { hands: _hands, playersOrder: _playersOrder, ...snapshot } = this.round as InternalRound
-    return snapshot
+    const { hands: _hands, playersOrder: _playersOrder, inheritanceSubmissions, ...snapshot } = this.round as InternalRound
+    return {
+      ...snapshot,
+      inheritanceSubmittedIds: [...inheritanceSubmissions.keys()]
+    }
   }
 
   private toPublic(): PublicRoomState {
@@ -448,7 +855,52 @@ export class Room {
 
   private toPrivate(playerId: string): PrivateRoomState {
     const player = this.requirePlayer(playerId)
-    return { public: this.toPublic(), playerId, seatCode: player.seatCode, hand: player.hand, reconnectToken: player.reconnectToken }
+    return {
+      public: this.toPublic(),
+      playerId,
+      seatCode: player.seatCode,
+      hand: player.hand,
+      submittedInheritanceCards: this.round?.inheritanceSubmissions.get(playerId)?.cards,
+      reconnectToken: player.reconnectToken
+    }
+  }
+
+  sendEmote(playerId: string, rawEmote: string): void {
+    const player = this.requirePlayer(playerId)
+    const emote = rawEmote.trim().slice(0, 8)
+    if (!emote) throw new Error('Emote is required')
+    this.broadcastEvent({
+      type: 'roomEmote',
+      payload: {
+        id: crypto.randomUUID(),
+        playerId,
+        displayName: player.displayName,
+        emote,
+        sentAt: Date.now()
+      }
+    })
+  }
+
+  playSoundboard(playerId: string, rawClipId: string, rawClipName: string): void {
+    const player = this.requirePlayer(playerId)
+    const clipId = rawClipId.trim().slice(0, 64)
+    const clipName = rawClipName.trim().slice(0, 32)
+    if (!clipId) throw new Error('Soundboard clip is required')
+    this.broadcastEvent({
+      type: 'roomSoundboard',
+      payload: {
+        id: crypto.randomUUID(),
+        playerId,
+        displayName: player.displayName,
+        clipId,
+        clipName: clipName || clipId,
+        sentAt: Date.now()
+      }
+    })
+  }
+
+  private broadcastEvent(message: { type: string; payload?: unknown }): void {
+    for (const player of this.players.values()) this.sendTo(player.playerId, message)
   }
 
   private broadcast(extra?: { type: string; payload?: unknown }): void {
@@ -465,8 +917,10 @@ export class Room {
     this.timers.clear()
     if (this.turnTimer) clearTimeout(this.turnTimer)
     if (this.inheritanceTimer) clearTimeout(this.inheritanceTimer)
+    if (this.bombWindowTimer) clearTimeout(this.bombWindowTimer)
     this.turnTimer = null
     this.inheritanceTimer = null
+    this.bombWindowTimer = null
   }
 }
 
