@@ -30,6 +30,13 @@ function broadcastSoundboardList(): void {
   }
 }
 
+function broadcastRoomList(): void {
+  const payload = JSON.stringify({ type: 'roomList', payload: rooms.listRooms() })
+  for (const ws of activeSockets) {
+    try { ws.send(payload) } catch { /* ignore closed socket */ }
+  }
+}
+
 const app = new Elysia()
   .get('/health', () => ({ ok: true }))
   .options('/api/soundboard/*', () => new Response(null, { status: 204, headers: corsHeaders }))
@@ -97,6 +104,10 @@ const app = new Elysia()
           return
         }
         if (message.type === 'createRoom') {
+          const previous = connections.get(ws.id)
+          if (previous?.playerId && previous.joinCode) {
+            try { rooms.get(previous.joinCode).detach(previous.playerId, ws) } catch { /* ignore */ }
+          }
           const parsedSeatCount = Number(payload.seatCount)
           const result = rooms.createRoom(String(payload.playerName ?? 'Host'), {
             deckCount: Number(payload.deckCount ?? 1),
@@ -107,21 +118,31 @@ const app = new Elysia()
           result.room.attach(result.player.playerId, result.player.reconnectToken, ws)
           connections.set(ws.id, { playerId: result.player.playerId, joinCode: result.room.joinCode })
           ws.send(JSON.stringify({ type: 'roomJoined', payload: { joinCode: result.room.joinCode, ...result.player } }))
+          broadcastRoomList()
           return
         }
         if (message.type === 'joinRoom') {
           const room = rooms.get(String(payload.joinCode ?? ''))
+          const previous = connections.get(ws.id)
           const player = room.addPlayer(crypto.randomUUID(), String(payload.playerName ?? 'Player'), typeof payload.seatCode === 'string' ? payload.seatCode : undefined)
+          if (previous?.playerId && previous.joinCode && (previous.joinCode !== room.joinCode || previous.playerId !== player.playerId)) {
+            try { rooms.get(previous.joinCode).detach(previous.playerId, ws) } catch { /* ignore */ }
+          }
           room.attach(player.playerId, player.reconnectToken, ws)
           connections.set(ws.id, { playerId: player.playerId, joinCode: room.joinCode })
           ws.send(JSON.stringify({ type: 'roomJoined', payload: { joinCode: room.joinCode, ...player } }))
+          broadcastRoomList()
           return
         }
         if (message.type === 'reconnect') {
           const playerId = String(payload.playerId ?? '')
+          const previous = connections.get(ws.id)
           let room
           try {
             room = rooms.get(String(payload.joinCode ?? ''))
+            if (previous?.playerId && previous.joinCode && (previous.joinCode !== room.joinCode || previous.playerId !== playerId)) {
+              try { rooms.get(previous.joinCode).detach(previous.playerId, ws) } catch { /* ignore */ }
+            }
             room.reconnect(playerId, String(payload.reconnectToken ?? ''), ws)
           } catch {
             // room gone / player unknown / bad token: client must drop its saved session
@@ -133,7 +154,16 @@ const app = new Elysia()
         }
         const connection = connections.get(ws.id)
         if (!connection?.playerId || !connection.joinCode) throw new Error('Join or create a room first')
-        rooms.get(connection.joinCode).handle(connection.playerId, message)
+        const activeRoom = rooms.get(connection.joinCode)
+        activeRoom.handle(connection.playerId, message)
+        if (activeRoom.isClosed()) {
+          for (const [socketId, conn] of connections.entries()) {
+            if (conn.joinCode === connection.joinCode) {
+              connections.set(socketId, { playerId: '', joinCode: '' })
+            }
+          }
+          broadcastRoomList()
+        }
       } catch (error) {
         ws.send(JSON.stringify({
           type: 'actionRejected',
@@ -148,7 +178,7 @@ const app = new Elysia()
       activeSockets.delete(ws)
       const connection = connections.get(ws.id)
       if (connection?.playerId && connection.joinCode) {
-        try { rooms.get(connection.joinCode).detach(connection.playerId) } catch { /* connection already gone */ }
+        try { rooms.get(connection.joinCode).detach(connection.playerId, ws) } catch { /* connection already gone */ }
       }
       connections.delete(ws.id)
     }

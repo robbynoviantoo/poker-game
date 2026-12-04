@@ -53,6 +53,22 @@ export class LeaderboardStore {
     transaction()
   }
 
+  renamePlayer(roomId: string, playerId: string, displayName: string): void {
+    const updateRoster = this.database.prepare(`
+      INSERT INTO room_players (room_id, player_id, display_name)
+      VALUES (?, ?, ?)
+      ON CONFLICT(room_id, player_id) DO UPDATE SET display_name = excluded.display_name
+    `)
+    const updateResults = this.database.prepare(`
+      UPDATE round_results SET display_name = ? WHERE room_id = ? AND player_id = ?
+    `)
+    const transaction = this.database.transaction(() => {
+      updateRoster.run(roomId, playerId, displayName)
+      updateResults.run(displayName, roomId, playerId)
+    })
+    transaction()
+  }
+
   recordRound(roomId: string, round: RoundSnapshot, players: Array<{ playerId: string; displayName: string }>): void {
     this.registerPlayers(roomId, players)
     const now = Date.now()

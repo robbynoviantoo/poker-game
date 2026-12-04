@@ -250,5 +250,71 @@ export function nextPlayer(playerIds: string[], currentId: string, eligible: (pl
   return null
 }
 
+/**
+ * Picks the smallest legal combination in `hand` for AFK auto-play:
+ * - On lead (`previous === null`): plays the weakest single card.
+ * - On respond: plays the weakest valid combination beating `previous`, or `null` if none exists (pass).
+ */
+export function findSmallestPlayableIds(hand: Card[], previous: Combination | null): string[] | null {
+  const playable = [...hand]
+    .filter((card) => card.playable !== false)
+    .sort((left, right) => rankStrength(left.rank) - rankStrength(right.rank)
+      || (suitOrder.get(right.suit) ?? 0) - (suitOrder.get(left.suit) ?? 0)
+      || left.deckIndex - right.deckIndex)
+
+  if (playable.length === 0) return null
+  if (!previous) return [playable[0].id]
+  if (previous.isBomb || (previous.type === 'single' && previous.highRank === '2')) return null
+
+  if (previous.type === 'single') {
+    const targetStrength = rankStrength(previous.highRank)
+    const match = playable.find((card) => rankStrength(card.rank) > targetStrength)
+    return match ? [match.id] : null
+  }
+
+  if (previous.type === 'double' || previous.type === 'triple' || previous.type === 'four') {
+    const targetStrength = rankStrength(previous.highRank)
+    const byRank = new Map<Rank, Card[]>()
+    for (const card of playable) {
+      if (rankStrength(card.rank) <= targetStrength) continue
+      const group = byRank.get(card.rank) ?? []
+      group.push(card)
+      byRank.set(card.rank, group)
+    }
+    const orderedGroups = [...byRank.entries()]
+      .filter(([, group]) => group.length >= previous.length)
+      .sort((a, b) => rankStrength(a[0]) - rankStrength(b[0]))
+    const best = orderedGroups[0]?.[1]
+    return best ? best.slice(0, previous.length).map((card) => card.id) : null
+  }
+
+  // previous.type === 'run'
+  const prevHighIndex = naturalRunRanks.indexOf(previous.highRank)
+  const bySuit = new Map<Suit, Map<Rank, Card>>()
+  for (const card of playable) {
+    if (!naturalRunRanks.includes(card.rank)) continue
+    let suitRanks = bySuit.get(card.suit)
+    if (!suitRanks) {
+      suitRanks = new Map<Rank, Card>()
+      bySuit.set(card.suit, suitRanks)
+    }
+    if (!suitRanks.has(card.rank)) suitRanks.set(card.rank, card)
+  }
+
+  for (let start = 0; start <= naturalRunRanks.length - previous.length; start += 1) {
+    const endIndex = start + previous.length - 1
+    if (endIndex <= prevHighIndex) continue
+    const window = naturalRunRanks.slice(start, start + previous.length)
+    for (const suit of [...SUITS].reverse()) {
+      const suitRanks = bySuit.get(suit)
+      if (suitRanks && window.every((rank) => suitRanks.has(rank))) {
+        return window.map((rank) => suitRanks.get(rank)!.id)
+      }
+    }
+  }
+
+  return null
+}
+
 export function isRank(value: string): value is Rank { return RANKS.includes(value as Rank) }
 export function isSuit(value: string): value is Suit { return SUITS.includes(value as Suit) }

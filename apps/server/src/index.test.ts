@@ -93,13 +93,15 @@ test('holds single 2 in 5s bombWindow identically with or without bombs, auto-co
   // First player without bomb cannot claimBomb
   expect(() => room.claimBomb(firstId)).toThrow('Not eligible to bomb')
 
-  // secondPlayer claims bomb -> gets 20s turn in playing phase to throw bomb
+  // secondPlayer claims bomb -> gets 10s turn in playing phase to throw bomb
   room.claimBomb(secondId)
   const afterClaim = (room as any).toPrivate(secondId).public.round
   expect(afterClaim.phase).toBe('playing')
   expect(afterClaim.activePlayerId).toBe(secondId)
   expect(afterClaim.bombWindowDeadline).toBeNull()
-  expect(afterClaim.turnDeadline - Date.now()).toBeGreaterThan(18000)
+  const bombTimeLeft = afterClaim.turnDeadline - Date.now()
+  expect(bombTimeLeft).toBeGreaterThan(8000)
+  expect(bombTimeLeft).toBeLessThanOrEqual(10500)
 
   // secondPlayer bombs firstPlayer -> round immediately ends, firstPlayer loses
   room.play(secondId, ['b-7s', 'b-7h', 'b-7d', 'b-7c'])
@@ -360,4 +362,245 @@ test('10s inheritance lets remaining players submit higher cards, highest wins l
   const cHandIds = (room as any).toPrivate(playerC.playerId).hand.map((c: { id: string }) => c.id)
   expect(bHandIds).toEqual(['b-6c'])
   expect(cHandIds).toEqual(['c-Js', 'c-5h'])
+})
+
+test('closeRoom notifies all players with roomClosed without tearing down sockets', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 3,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('guest-1', 'Guest')
+
+  const hostMessages: string[] = []
+  const guestMessages: string[] = []
+  let closedCalled = 0
+  room.attach(host.playerId, host.reconnectToken, { send: (m) => hostMessages.push(m), close: () => { closedCalled += 1 } })
+  room.attach(guest.playerId, guest.reconnectToken, { send: (m) => guestMessages.push(m), close: () => { closedCalled += 1 } })
+
+  room.close(host.playerId)
+
+  expect(room.isClosed()).toBe(true)
+  expect(() => manager.get(room.joinCode)).toThrow('Room is no longer available')
+  expect(hostMessages.some((raw) => JSON.parse(raw).type === 'roomClosed')).toBe(true)
+  expect(guestMessages.some((raw) => JSON.parse(raw).type === 'roomClosed')).toBe(true)
+  expect(closedCalled).toBe(0)
+})
+
+test('player disconnect and rejoin mid-round preserves turn flow, seat, and cards', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Player A', {
+    deckCount: 1,
+    seatCount: 3,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const playerB = room.addPlayer('player-b', 'Player B')
+  const playerC = room.addPlayer('player-c', 'Player C')
+  const sockA = { send: () => {}, close: () => {} }
+  const sockB1 = { send: () => {}, close: () => {} }
+  const sockB2 = { send: () => {}, close: () => {} }
+  const sockC = { send: () => {}, close: () => {} }
+  room.attach(host.playerId, host.reconnectToken, sockA)
+  room.attach(playerB.playerId, playerB.reconnectToken, sockB1)
+  room.attach(playerC.playerId, playerC.reconnectToken, sockC)
+  room.startRound(host.playerId)
+
+  ;(room as any).players.get(host.playerId).hand = [
+    { id: 'a-5s', deckIndex: 0, rank: '5', suit: 'spades', playable: true },
+    { id: 'a-9h', deckIndex: 0, rank: '9', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).players.get(playerB.playerId).hand = [
+    { id: 'b-7d', deckIndex: 0, rank: '7', suit: 'diamonds', playable: true },
+    { id: 'b-Kc', deckIndex: 0, rank: 'K', suit: 'clubs', playable: true }
+  ]
+  ;(room as any).players.get(playerC.playerId).hand = [
+    { id: 'c-4c', deckIndex: 0, rank: '4', suit: 'clubs', playable: true },
+    { id: 'c-As', deckIndex: 0, rank: 'A', suit: 'spades', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+
+  // B disconnects while A leads, then A plays 5♠ and C passes -> trick resets cleanly back to A (not stuck on offline B or looped to C)
+  room.detach(playerB.playerId, sockB1)
+  room.play(host.playerId, ['a-5s'])
+  expect((room as any).toPrivate(host.playerId).public.round.activePlayerId).toBe(playerC.playerId)
+  room.pass(playerC.playerId)
+  const afterCPass = (room as any).toPrivate(host.playerId).public.round
+  expect(afterCPass.activePlayerId).toBe(host.playerId)
+  expect(afterCPass.turnMode).toBe('lead')
+  expect(afterCPass.lastPlay).toBeNull()
+
+  // B rejoins via fresh join flow (same name, no localStorage session) and reclaims exact seat & cards without duplicating players
+  const reclaimed = room.addPlayer('new-random-id', 'Player B')
+  expect(reclaimed.playerId).toBe(playerB.playerId)
+  expect(reclaimed.seatCode).toBe(playerB.seatCode)
+  room.attach(reclaimed.playerId, reclaimed.reconnectToken, sockB2)
+  expect((room as any).toPrivate(playerB.playerId).public.players).toHaveLength(3)
+  expect((room as any).toPrivate(playerB.playerId).hand.map((c: { id: string }) => c.id)).toEqual(['b-7d', 'b-Kc'])
+
+  // Stale close callback from sockB1 must NOT detach the new live sockB2 session
+  room.detach(playerB.playerId, sockB1)
+  expect((room as any).players.get(playerB.playerId).online).toBe(true)
+
+  // If all players briefly disconnect and B reconnects, turn resumes instead of staying null
+  room.detach(host.playerId, sockA)
+  room.detach(playerC.playerId, sockC)
+  room.detach(playerB.playerId, sockB2)
+  expect((room as any).round.activePlayerId).toBeNull()
+
+  const sockB3 = { send: () => {}, close: () => {} }
+  room.reconnect(reclaimed.playerId, reclaimed.reconnectToken, sockB3)
+  expect((room as any).round.activePlayerId).toBe(playerB.playerId)
+  expect((room as any).round.turnDeadline).not.toBeNull()
+})
+
+test('playing poker (2) as last card immediately ends the round and marks player as loser even with 3+ players', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Darsono', {
+    deckCount: 1,
+    seatCount: 3,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const playerB = room.addPlayer('player-b', 'Budi')
+  const playerC = room.addPlayer('player-c', 'Citra')
+  room.startRound(host.playerId)
+
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'd-2s', deckIndex: 0, rank: '2', suit: 'spades', playable: true }]
+  ;(room as any).players.get(playerB.playerId).hand = [{ id: 'b-7h', deckIndex: 0, rank: '7', suit: 'hearts', playable: true }]
+  ;(room as any).players.get(playerC.playerId).hand = [{ id: 'c-9c', deckIndex: 0, rank: '9', suit: 'clubs', playable: true }]
+  ;(room as any).round.activePlayerId = host.playerId
+
+  room.play(host.playerId, ['d-2s'])
+  const pub = (room as any).toPrivate(host.playerId).public
+  expect(pub.status).toBe('betweenRounds')
+  expect(pub.round.phase).toBe('complete')
+  expect(pub.round.winnerReason).toBe('last-card-two')
+  expect(pub.round.loserPlayerId).toBe(host.playerId)
+  expect(pub.round.finishedOrder).toEqual([playerB.playerId, playerC.playerId])
+})
+
+test('renamePlayer updates player name in-game and syncs leaderboard entries automatically', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Nama Lama', {
+    deckCount: 1,
+    seatCount: 3,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const playerB = room.addPlayer('player-b', 'Budi')
+  const messages: string[] = []
+  room.attach(host.playerId, host.reconnectToken, { send: (msg) => messages.push(msg), close: () => {} })
+  room.startRound(host.playerId)
+
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-As', deckIndex: 0, rank: 'A', suit: 'spades', playable: true }]
+  ;(room as any).players.get(playerB.playerId).hand = [{ id: 'b-7h', deckIndex: 0, rank: '7', suit: 'hearts', playable: true }]
+  ;(room as any).round.activePlayerId = host.playerId
+  room.play(host.playerId, ['h-As'])
+
+  // Rename after round 1 recorded in SQLite, and start round 2 in-game then rename again
+  room.startRound(playerB.playerId)
+  messages.length = 0
+  room.handle(host.playerId, { type: 'renamePlayer', payload: { name: 'Nama Baru Pro' } })
+
+  const snapshot = (room as any).toPrivate(host.playerId)
+  expect(snapshot.public.players.find((p: { playerId: string }) => p.playerId === host.playerId).displayName).toBe('Nama Baru Pro')
+
+  const board = room.getLeaderboard() as Array<{ playerId: string; displayName: string; wins: number }>
+  const updatedEntry = board.find((entry) => entry.playerId === host.playerId)
+  expect(updatedEntry?.displayName).toBe('Nama Baru Pro')
+  expect(updatedEntry?.wins).toBe(1)
+
+  expect(messages.some((raw) => {
+    const parsed = JSON.parse(raw)
+    return parsed.type === 'roomLeaderboard' && parsed.payload.some((r: { playerId: string; displayName: string }) => r.playerId === host.playerId && r.displayName === 'Nama Baru Pro')
+  })).toBe(true)
+})
+
+test('host can pause and resume round while preserving turn deadline and blocking plays during pause', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 2,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('guest-1', 'Guest')
+  room.startRound(host.playerId)
+
+  const roundSnapshotBefore = (room as any).toPrivate(host.playerId).public.round
+  const activeId = roundSnapshotBefore.activePlayerId as string
+  const activeHand = (room as any).players.get(activeId).hand
+  const firstPlayable = activeHand.find((c: { playable?: boolean }) => c.playable !== false)
+
+  // Non-host cannot pause
+  expect(() => room.handle(guest.playerId, { type: 'pauseGame' })).toThrow('Host permission required')
+
+  // Host pauses -> turnDeadline freezes and plays are rejected
+  room.handle(host.playerId, { type: 'pauseGame' })
+  const pausedRound = (room as any).toPrivate(host.playerId).public.round
+  expect(pausedRound.paused).toBe(true)
+  expect(pausedRound.turnDeadline).toBeNull()
+  expect(() => room.play(activeId, [firstPlayable.id])).toThrow('Game sedang dijeda oleh host')
+
+  // Host resumes -> round unpauses and turnDeadline is restored
+  room.handle(host.playerId, { type: 'resumeGame' })
+  const resumedRound = (room as any).toPrivate(host.playerId).public.round
+  expect(resumedRound.paused).toBe(false)
+  expect(resumedRound.turnDeadline).not.toBeNull()
+})
+
+test('AFK timeout automatically plays smallest valid card(s) and passes if none beat', async () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 2,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('guest-1', 'Guest')
+  room.startRound(host.playerId)
+
+  ;(room as any).players.get(host.playerId).hand = [
+    { id: 'h-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true },
+    { id: 'h-Ks', deckIndex: 0, rank: 'K', suit: 'spades', playable: true }
+  ]
+  ;(room as any).players.get(guest.playerId).hand = [
+    { id: 'g-4h', deckIndex: 0, rank: '4', suit: 'hearts', playable: true },
+    { id: 'g-9d', deckIndex: 0, rank: '9', suit: 'diamonds', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  // Force short idle timeout for Host -> auto-plays 5♣, shifting turn to Guest
+  ;(room as any).scheduleTurnMs(30)
+  await new Promise((resolve) => setTimeout(resolve, 65))
+
+  const afterHostAfk = (room as any).toPrivate(guest.playerId).public.round
+  expect(afterHostAfk.playHistory).toHaveLength(1)
+  expect(afterHostAfk.playHistory[0].cards[0].id).toBe('h-5c')
+  expect(afterHostAfk.playHistory[0].autoPlayed).toBe(true)
+  expect(afterHostAfk.activePlayerId).toBe(guest.playerId)
+  expect((room as any).toPrivate(guest.playerId).public.players.find((p: { playerId: string }) => p.playerId === host.playerId).afk).toBe(true)
+
+  // Guest now also goes AFK -> auto-plays 9♦ (smallest card beating 5♣, skipping 4♥)
+  ;(room as any).scheduleTurnMs(30)
+  await new Promise((resolve) => setTimeout(resolve, 65))
+
+  const afterGuestAfk = (room as any).toPrivate(host.playerId).public.round
+  expect(afterGuestAfk.playHistory).toHaveLength(2)
+  expect(afterGuestAfk.playHistory[1].cards[0].id).toBe('g-9d')
+  expect(afterGuestAfk.playHistory[1].autoPlayed).toBe(true)
+  expect(afterGuestAfk.activePlayerId).toBe(host.playerId)
+  expect((room as any).toPrivate(host.playerId).public.players.find((p: { playerId: string }) => p.playerId === guest.playerId).afk).toBe(true)
+
+  // Host cancels AFK or acts manually -> clears afk flag
+  room.handle(host.playerId, { type: 'cancelAfk' })
+  expect((room as any).toPrivate(host.playerId).public.players.find((p: { playerId: string }) => p.playerId === host.playerId).afk).toBe(false)
+
+  // Clear timer so test exits cleanly
+  ;(room as any).clearTimers()
 })

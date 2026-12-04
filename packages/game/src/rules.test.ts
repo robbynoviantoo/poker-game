@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Card } from './types.ts'
-import { canBeat, dealCards, discardThrees, evaluateCombination, findFirstBombIds, getBeatingCardIds, hasBomb, makeDeck, sortHand } from './rules.ts'
+import { canBeat, dealCards, discardThrees, evaluateCombination, findFirstBombIds, findSmallestPlayableIds, getBeatingCardIds, hasBomb, makeDeck, sortHand } from './rules.ts'
 
 const card = (rank: Card['rank'], suit: Card['suit'], id = `${rank}-${suit}`): Card => ({ id, deckIndex: 0, rank, suit, playable: true })
 
@@ -80,5 +80,36 @@ describe('game rules', () => {
     expect(findFirstBombIds(bombHand)).toEqual(['4-spades', '4-hearts', '4-diamonds', '4-clubs'])
     expect(hasBomb(bombHand)).toBe(true)
     expect(hasBomb(hand)).toBe(false)
+  })
+
+  test('picks smallest legal combination for AFK auto-play on lead and respond', () => {
+    const hand = [
+      card('5', 'hearts'),
+      card('5', 'spades'),
+      card('6', 'hearts'),
+      card('7', 'hearts'),
+      card('9', 'clubs'),
+      card('J', 'diamonds'),
+      card('J', 'clubs')
+    ]
+
+    // Lead picks weakest single card (5 of hearts)
+    expect(findSmallestPlayableIds(hand, null)).toEqual(['5-hearts'])
+
+    // Single respond picks weakest beating card
+    const singleEight = evaluateCombination([card('8', 'spades')])!
+    expect(findSmallestPlayableIds(hand, singleEight)).toEqual(['9-clubs'])
+
+    // Double respond picks weakest beating pair
+    const doubleSix = evaluateCombination([card('6', 'spades'), card('6', 'diamonds')])!
+    expect(findSmallestPlayableIds(hand, doubleSix)).toEqual(['J-clubs', 'J-diamonds'])
+
+    // Run respond picks weakest beating run
+    const runLow = evaluateCombination([card('4', 'spades'), card('5', 'spades'), card('6', 'spades')])!
+    expect(findSmallestPlayableIds(hand, runLow)).toEqual(['5-hearts', '6-hearts', '7-hearts'])
+
+    // Returns null if unable to beat
+    const tripleTen = evaluateCombination([card('10', 'spades'), card('10', 'hearts'), card('10', 'clubs')])!
+    expect(findSmallestPlayableIds(hand, tripleTen)).toBeNull()
   })
 })

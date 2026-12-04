@@ -28,6 +28,7 @@ export interface PlayRecord {
   combination: Combination
   playedAt: number
   autoContinue?: boolean
+  autoPlayed?: boolean
   bombedPlayerId?: string
 }
 
@@ -54,6 +55,7 @@ export interface PlayerSnapshot {
   seatCode: string
   displayName: string
   online: boolean
+  afk?: boolean
   roundStatus: 'waiting' | 'active' | 'finished' | 'lost' | 'spectator' | 'skipped' | 'autoWinner'
   cardCount: number
   isHost: boolean
@@ -79,6 +81,7 @@ export interface RoundSnapshot {
   inheritancePassedIds?: string[]
   bombWindowDeadline: number | null
   winnerReason: string | null
+  paused?: boolean
 }
 
 export interface PublicRoomState {

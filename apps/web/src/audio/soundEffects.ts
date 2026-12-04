@@ -1,12 +1,35 @@
 const MUTE_STORAGE_KEY = 'pokeran:soundMuted'
 const VOLUME_STORAGE_KEY = 'pokeran:soundVolume'
 const CLIP_VOLUMES_STORAGE_KEY = 'pokeran:clipVolumes'
-const HIDDEN_PRESETS_STORAGE_KEY = 'pokeran:hiddenPresets'
+const MUTED_SOUNDBOARD_PLAYERS_STORAGE_KEY = 'pokeran:mutedSoundboardPlayers'
+const BGM_ENABLED_STORAGE_KEY = 'pokeran:bgmEnabled'
+const BGM_VOLUME_STORAGE_KEY = 'pokeran:bgmVolume'
 
 let audioContext: AudioContext | null = null
 let masterGainNode: GainNode | null = null
+let mediaGainNode: GainNode | null = null
 let compressorNode: DynamicsCompressorNode | null = null
 let noiseBuffer: AudioBuffer | null = null
+let bgmAudio: HTMLAudioElement | null = null
+let hasUserInteracted = false
+const activeClipGains = new Map<string, Set<GainNode>>()
+let bgmEnabled = (() => {
+  try {
+    return window.localStorage.getItem(BGM_ENABLED_STORAGE_KEY) !== 'false'
+  } catch {
+    return true
+  }
+})()
+let bgmVolumePercent = (() => {
+  try {
+    const raw = window.localStorage.getItem(BGM_VOLUME_STORAGE_KEY)
+    if (raw === null) return 100
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? Math.min(100, Math.max(0, Math.round(parsed))) : 100
+  } catch {
+    return 100
+  }
+})()
 let muted = (() => {
   try {
     return window.localStorage.getItem(MUTE_STORAGE_KEY) === 'true'
@@ -16,8 +39,10 @@ let muted = (() => {
 })()
 let volumePercent = (() => {
   try {
-    const raw = Number(window.localStorage.getItem(VOLUME_STORAGE_KEY))
-    return Number.isFinite(raw) ? Math.min(150, Math.max(0, raw)) : 100
+    const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY)
+    if (raw === null) return 100
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? Math.min(150, Math.max(0, Math.round(parsed))) : 100
   } catch {
     return 100
   }
@@ -26,6 +51,17 @@ let volumePercent = (() => {
 function currentGainValue(): number {
   if (muted || volumePercent <= 0) return 0
   return (volumePercent / 100) * 2.8
+}
+
+function currentMediaGainValue(): number {
+  if (muted || volumePercent <= 0) return 0
+  return Math.min(1.5, Math.max(0, volumePercent / 100))
+}
+
+function perceptualClipGain(percent: number): number {
+  if (percent <= 0) return 0
+  const ratio = Math.min(1.5, Math.max(0, percent / 100))
+  return Math.pow(ratio, 1.8)
 }
 
 function getAudioContext(): AudioContext | null {
@@ -45,6 +81,10 @@ function getAudioContext(): AudioContext | null {
     masterGainNode.gain.setValueAtTime(currentGainValue(), audioContext.currentTime)
     masterGainNode.connect(compressorNode)
     compressorNode.connect(audioContext.destination)
+
+    mediaGainNode = audioContext.createGain()
+    mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
+    mediaGainNode.connect(audioContext.destination)
   }
   if (audioContext.state === 'suspended') void audioContext.resume().catch(() => {})
   return audioContext
@@ -52,6 +92,10 @@ function getAudioContext(): AudioContext | null {
 
 function getOutputNode(ctx: AudioContext): AudioNode {
   return masterGainNode ?? ctx.destination
+}
+
+function getMediaOutputNode(ctx: AudioContext): AudioNode {
+  return mediaGainNode ?? ctx.destination
 }
 
 function getNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -84,6 +128,9 @@ export function setSoundMuted(nextMuted: boolean): void {
   if (audioContext && masterGainNode) {
     masterGainNode.gain.setValueAtTime(currentGainValue(), audioContext.currentTime)
   }
+  if (audioContext && mediaGainNode) {
+    mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
+  }
   if (!nextMuted) unlockAudio()
 }
 
@@ -96,6 +143,9 @@ export function setSoundVolume(nextPercent: number): void {
   }
   if (audioContext && masterGainNode) {
     masterGainNode.gain.setValueAtTime(currentGainValue(), audioContext.currentTime)
+  }
+  if (audioContext && mediaGainNode) {
+    mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
   }
   if (!muted && volumePercent > 0) unlockAudio()
 }
@@ -113,16 +163,6 @@ let clipVolumes: Record<string, number> = (() => {
     return out
   } catch {
     return {}
-  }
-})()
-
-let hiddenPresetIds: Set<string> = (() => {
-  try {
-    const raw = window.localStorage.getItem(HIDDEN_PRESETS_STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) as unknown : []
-    return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [])
-  } catch {
-    return new Set<string>()
   }
 })()
 
@@ -144,35 +184,66 @@ export function setClipVolume(clipId: string, nextPercent: number): number {
   } catch {
     // ignore storage errors
   }
+  const gains = activeClipGains.get(clipId)
+  if (gains && audioContext) {
+    const nextGain = perceptualClipGain(clamped)
+    for (const gainNode of gains) {
+      gainNode.gain.setValueAtTime(nextGain, audioContext.currentTime)
+    }
+  }
   return clamped
-}
-
-export function getHiddenPresetIds(): string[] {
-  return [...hiddenPresetIds]
-}
-
-export function hidePresetSoundboard(clipId: string): string[] {
-  hiddenPresetIds.add(clipId)
-  try {
-    window.localStorage.setItem(HIDDEN_PRESETS_STORAGE_KEY, JSON.stringify([...hiddenPresetIds]))
-  } catch {
-    // ignore storage errors
-  }
-  return [...hiddenPresetIds]
-}
-
-export function restorePresetSoundboards(): string[] {
-  hiddenPresetIds.clear()
-  try {
-    window.localStorage.removeItem(HIDDEN_PRESETS_STORAGE_KEY)
-  } catch {
-    // ignore storage errors
-  }
-  return []
 }
 
 let pokerFireBuffer: AudioBuffer | null = null
 let pokerFireLoadPromise: Promise<AudioBuffer | null> | null = null
+let yourTurnVoiceBuffer: AudioBuffer | null = null
+let yourTurnVoiceLoadPromise: Promise<AudioBuffer | null> | null = null
+let mutedSoundboardPlayerIds: Set<string> = (() => {
+  try {
+    const raw = window.localStorage.getItem(MUTED_SOUNDBOARD_PLAYERS_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) as unknown : []
+    return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [])
+  } catch {
+    return new Set<string>()
+  }
+})()
+
+export function getMutedSoundboardPlayerIds(): string[] {
+  return [...mutedSoundboardPlayerIds]
+}
+
+export function toggleMutedSoundboardPlayer(playerId: string): string[] {
+  if (mutedSoundboardPlayerIds.has(playerId)) {
+    mutedSoundboardPlayerIds.delete(playerId)
+  } else {
+    mutedSoundboardPlayerIds.add(playerId)
+  }
+  try {
+    window.localStorage.setItem(MUTED_SOUNDBOARD_PLAYERS_STORAGE_KEY, JSON.stringify([...mutedSoundboardPlayerIds]))
+  } catch {
+    // ignore storage errors
+  }
+  return [...mutedSoundboardPlayerIds]
+}
+
+export function preloadYourTurnVoice(): Promise<AudioBuffer | null> {
+  if (yourTurnVoiceBuffer) return Promise.resolve(yourTurnVoiceBuffer)
+  if (yourTurnVoiceLoadPromise) return yourTurnVoiceLoadPromise
+  const ctx = getAudioContext()
+  if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null)
+  yourTurnVoiceLoadPromise = fetch('/audio/your-turn.m4a')
+    .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Audio fetch failed'))))
+    .then((raw) => ctx.decodeAudioData(raw.slice(0)))
+    .then((decoded) => {
+      yourTurnVoiceBuffer = decoded
+      return decoded
+    })
+    .catch(() => null)
+    .finally(() => {
+      yourTurnVoiceLoadPromise = null
+    })
+  return yourTurnVoiceLoadPromise
+}
 
 export function preloadPokerFireSfx(): Promise<AudioBuffer | null> {
   if (pokerFireBuffer) return Promise.resolve(pokerFireBuffer)
@@ -193,10 +264,75 @@ export function preloadPokerFireSfx(): Promise<AudioBuffer | null> {
   return pokerFireLoadPromise
 }
 
+function getBacksoundAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null
+  if (!bgmAudio) {
+    bgmAudio = new Audio('/audio/pokerun.mp3')
+    bgmAudio.loop = true
+    bgmAudio.preload = 'auto'
+  }
+  return bgmAudio
+}
+
+function targetBgmGain(): number {
+  if (!bgmEnabled || bgmVolumePercent <= 0) return 0
+  return Math.min(1, Math.pow(bgmVolumePercent / 100, 1.8) * 0.55)
+}
+
+export function syncBacksoundPlayback(): void {
+  const nextVolume = targetBgmGain()
+  if (nextVolume <= 0) {
+    if (bgmAudio) {
+      bgmAudio.volume = 0
+      bgmAudio.pause()
+    }
+    return
+  }
+  const audio = getBacksoundAudio()
+  if (!audio) return
+  audio.volume = nextVolume
+  if (hasUserInteracted && audio.paused) {
+    void audio.play().catch(() => {})
+  }
+}
+
+export function isBacksoundEnabled(): boolean {
+  return bgmEnabled
+}
+
+export function getBacksoundVolume(): number {
+  return bgmVolumePercent
+}
+
+export function setBacksoundEnabled(nextEnabled: boolean): void {
+  hasUserInteracted = true
+  bgmEnabled = nextEnabled
+  try {
+    window.localStorage.setItem(BGM_ENABLED_STORAGE_KEY, String(nextEnabled))
+  } catch {
+    // ignore storage errors
+  }
+  syncBacksoundPlayback()
+}
+
+export function setBacksoundVolume(nextPercent: number): void {
+  hasUserInteracted = true
+  bgmVolumePercent = Math.min(100, Math.max(0, Math.round(nextPercent)))
+  try {
+    window.localStorage.setItem(BGM_VOLUME_STORAGE_KEY, String(bgmVolumePercent))
+  } catch {
+    // ignore storage errors
+  }
+  syncBacksoundPlayback()
+}
+
 export function unlockAudio(): void {
+  hasUserInteracted = true
+  syncBacksoundPlayback()
   if (muted) return
   getAudioContext()
   void preloadPokerFireSfx()
+  void preloadYourTurnVoice()
 }
 
 function playNoiseBurst(duration: number, frequency: number, q: number, gainPeak: number, delay = 0, gainScale = 1): void {
@@ -259,6 +395,17 @@ function playTone(
   osc.stop(start + duration + 0.015)
 }
 
+/** Rapid riffle flutter while cards are being shuffled before dealing. */
+export function playShuffleRiffleSound(): void {
+  const riffleCount = 9
+  for (let index = 0; index < riffleCount; index += 1) {
+    const delay = index * 0.058
+    const freq = 1650 + (index % 4) * 260
+    playNoiseBurst(0.036, freq, 2.4, 0.095, delay)
+    playTone('triangle', 220 + (index % 3) * 35, 130, 0.032, 0.025, delay)
+  }
+}
+
 /** Crisp card flick sound when dealing a card onto the hand. */
 export function playDealSound(pitchOffset = 0): void {
   const centerFreq = 1900 + (pitchOffset % 5) * 140
@@ -270,6 +417,22 @@ export function playDealSound(pitchOffset = 0): void {
 export function playCardSelectSound(): void {
   playNoiseBurst(0.025, 2600, 3.0, 0.06)
   playTone('sine', 520, 620, 0.03, 0.035)
+}
+
+let lastCardHoverAtMs = 0
+
+/** Soft, silky card-fanning flick when sweeping/hovering across cards in hand. */
+export function playCardHoverSound(cardIndex = 0, totalCards = 1): void {
+  const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  if (nowMs - lastCardHoverAtMs < 26) return
+  lastCardHoverAtMs = nowMs
+
+  const ratio = totalCards > 1 ? Math.min(1, Math.max(0, cardIndex / (totalCards - 1))) : 0.5
+  const brushFreq = 2050 + ratio * 1250
+  const toneStart = 390 + ratio * 240
+  const toneEnd = toneStart * 1.12
+  playNoiseBurst(0.018, brushFreq, 2.5, 0.036)
+  playTone('sine', toneStart, toneEnd, 0.024, 0.02)
 }
 
 /** Card slap on felt when cards are played. */
@@ -350,10 +513,34 @@ export function playPassSound(): void {
   playNoiseBurst(0.045, 780, 1.8, 0.05)
 }
 
-/** Gentle two-note chime when it becomes the player's turn. */
+function startYourTurnVoice(ctx: AudioContext, buffer: AudioBuffer, delaySeconds = 0): void {
+  const source = ctx.createBufferSource()
+  source.buffer = buffer
+  const voiceGain = ctx.createGain()
+  voiceGain.gain.setValueAtTime(0.75, ctx.currentTime + delaySeconds)
+  source.connect(voiceGain)
+  voiceGain.connect(getOutputNode(ctx))
+  source.start(ctx.currentTime + delaySeconds)
+}
+
+/** Crisp cue chime + spoken "It's your turn!" voice when it becomes the player's turn. */
 export function playYourTurnSound(delaySeconds = 0): void {
-  playTone('sine', 523.25, 523.25, 0.13, 0.07, delaySeconds)
-  playTone('sine', 659.25, 659.25, 0.18, 0.08, delaySeconds + 0.085)
+  if (muted || volumePercent <= 0) return
+  playTone('sine', 523.25, 523.25, 0.11, 0.045, delaySeconds)
+  playTone('sine', 659.25, 659.25, 0.15, 0.055, delaySeconds + 0.075)
+
+  const ctx = getAudioContext()
+  if (!ctx) return
+  if (yourTurnVoiceBuffer) {
+    startYourTurnVoice(ctx, yourTurnVoiceBuffer, delaySeconds + 0.06)
+    return
+  }
+  void preloadYourTurnVoice().then((buffer) => {
+    if (!buffer || muted || volumePercent <= 0) return
+    const freshCtx = getAudioContext()
+    if (!freshCtx) return
+    startYourTurnVoice(freshCtx, buffer, 0)
+  })
 }
 
 /** Subtle soft cue when the active turn shifts to another player. */
@@ -403,46 +590,13 @@ export function playRoundCompleteSound(won: boolean, delaySeconds = 0): void {
   playRoundLoseSound(delaySeconds)
 }
 
-export const PRESET_SOUNDBOARDS = [
-  { id: 'preset:laugh', name: 'Ngakak' },
-  { id: 'preset:shock', name: 'Kaget!' },
-  { id: 'preset:clap', name: 'Tepuk Tangan' },
-  { id: 'preset:horn', name: 'Gas!' }
-] as const
-
 const decodedClipCache = new Map<string, AudioBuffer>()
-
-function playPresetSoundboard(clipId: string, gainScale = 1): void {
-  switch (clipId) {
-    case 'preset:laugh':
-      for (let i = 0; i < 5; i += 1) {
-        playTone('triangle', 460 + (i % 2) * 80, 340, 0.09, 0.11, i * 0.11, gainScale)
-      }
-      break
-    case 'preset:shock':
-      playTone('sawtooth', 587.33, 554.37, 0.35, 0.09, 0, gainScale)
-      playTone('sawtooth', 415.3, 392, 0.35, 0.08, 0, gainScale)
-      break
-    case 'preset:clap':
-      for (let i = 0; i < 6; i += 1) {
-        playNoiseBurst(0.06, 1750 + (i % 3) * 260, 1.4, 0.22, i * 0.085, gainScale)
-      }
-      break
-    case 'preset:horn':
-      playTone('sawtooth', 392, 392, 0.14, 0.1, 0, gainScale)
-      playTone('sawtooth', 523.25, 523.25, 0.34, 0.12, 0.14, gainScale)
-      break
-  }
-}
 
 export async function playSoundboardClip(clipId: string, audioUrl?: string, fallbackVolumePercent = 100): Promise<void> {
   if (muted || volumePercent <= 0) return
-  const clipScale = getClipVolume(clipId, fallbackVolumePercent) / 100
+  const clipPercent = getClipVolume(clipId, fallbackVolumePercent)
+  const clipScale = perceptualClipGain(clipPercent)
   if (clipScale <= 0) return
-  if (clipId.startsWith('preset:')) {
-    playPresetSoundboard(clipId, clipScale)
-    return
-  }
   if (!audioUrl) return
   const ctx = getAudioContext()
   if (!ctx) return
@@ -460,12 +614,21 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
     source.buffer = buffer
     const clipGain = ctx.createGain()
     clipGain.gain.setValueAtTime(clipScale, ctx.currentTime)
+    let activeSet = activeClipGains.get(clipId)
+    if (!activeSet) {
+      activeSet = new Set<GainNode>()
+      activeClipGains.set(clipId, activeSet)
+    }
+    activeSet.add(clipGain)
+    source.onended = () => {
+      activeClipGains.get(clipId)?.delete(clipGain)
+    }
     source.connect(clipGain)
-    clipGain.connect(getOutputNode(ctx))
+    clipGain.connect(getMediaOutputNode(ctx))
     source.start(0, 0, Math.min(5, buffer.duration))
   } catch {
     const audio = new Audio(audioUrl)
-    audio.volume = Math.min(1, (volumePercent / 100) * clipScale)
+    audio.volume = Math.min(1, currentMediaGainValue() * clipScale)
     void audio.play().catch(() => {})
     window.setTimeout(() => audio.pause(), 5000)
   }
@@ -513,9 +676,9 @@ export function playAudioSlice(
   const source = ctx.createBufferSource()
   source.buffer = buffer
   const clipGain = ctx.createGain()
-  clipGain.gain.setValueAtTime(Math.min(1.5, Math.max(0, clipVolumePercent / 100)), ctx.currentTime)
+  clipGain.gain.setValueAtTime(perceptualClipGain(clipVolumePercent), ctx.currentTime)
   source.connect(clipGain)
-  clipGain.connect(getOutputNode(ctx))
+  clipGain.connect(getMediaOutputNode(ctx))
   let stopped = false
   source.onended = () => {
     if (!stopped) onEnded?.()
