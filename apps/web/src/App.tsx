@@ -854,7 +854,6 @@ export default function App() {
           isPaused={isPaused}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onPauseResume={() => send(isPaused ? 'resumeGame' : 'pauseGame')}
-          onCancelAfk={() => send('cancelAfk')}
           onSendEmote={(emote) => send('sendEmote', { emote })}
           onPlaySoundboard={(clipId, clipName) => send('playSoundboard', { clipId, clipName })}
           onChangeClipVolume={(clipId, vol) => void handleClipVolumeChange(clipId, vol)}
@@ -936,6 +935,21 @@ export default function App() {
             <span className="your-turn-screen-kicker">{publicRoom.displayName}</span>
             <strong>{text.room.yourTurnCallout}</strong>
             <span className="your-turn-screen-mode">{turnSplash.mode}</span>
+          </div>
+        </div>
+      )}
+      {isInRound && currentPlayer?.afk && currentPlayer.roundStatus === 'active' && !isPaused && (
+        <div className="afk-confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="afk-confirm-title">
+          <div className="panel afk-confirm-card">
+            <span className="afk-blink-badge">
+              <span className="afk-blink-dot" aria-hidden="true" />
+              {text.room.afkOverlayKicker}
+            </span>
+            <h2 id="afk-confirm-title">{text.room.afkOverlayTitle}</h2>
+            <p className="muted">{text.room.afkOverlayDesc}</p>
+            <button type="button" className="primary-button afk-resume-btn" onClick={() => send('cancelAfk')}>
+              {text.room.cancelAfkButton}
+            </button>
           </div>
         </div>
       )}
@@ -1214,23 +1228,13 @@ function SeatGrid({
                 {isWinner && <CrownIcon />}
                 <MarqueeName text={player.displayName} />
               </strong>
-              <p>{statusLabel}</p>
+              <p className="seat-status-line">
+                {isAfk && <span className="seat-afk-badge">{text.room.afkBadge}</span>}
+                <span>{statusLabel}</span>
+              </p>
             </div>
             <div className="seat-meta">
               <span className="seat-meta-main">
-                {!isSelf && onToggleMuteSoundboard && (
-                  <button
-                    type="button"
-                    className={`seat-sound-btn ${isSoundMutedByMe ? 'muted' : ''}`}
-                    title={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
-                    aria-label={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
-                    aria-pressed={isSoundMutedByMe}
-                    onClick={() => onToggleMuteSoundboard(player.playerId)}
-                  >
-                    <SpeakerIcon muted={isSoundMutedByMe} />
-                  </button>
-                )}
-                {isAfk && <span className="seat-afk-badge">{text.room.afkBadge}</span>}
                 {inRound && (
                   isWinner
                     ? <span className="seat-winner-badge"><CrownIcon /> {place > 0 ? `#${place}` : text.room.finished}</span>
@@ -1238,22 +1242,38 @@ function SeatGrid({
                 )}
                 <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
               </span>
-              {canKickTarget && (
-                <button
-                  type="button"
-                  className={`seat-kick-btn ${isConfirmingKick ? 'confirm' : ''}`}
-                  title={text.room.kickPlayerTitle(player.displayName)}
-                  onClick={() => {
-                    if (isConfirmingKick) {
-                      setConfirmKickId(null)
-                      onKickPlayer?.(player.playerId)
-                    } else {
-                      setConfirmKickId(player.playerId)
-                    }
-                  }}
-                >
-                  {isConfirmingKick ? text.room.kickConfirmButton : text.room.kickButton}
-                </button>
+              {((!isSelf && Boolean(onToggleMuteSoundboard)) || canKickTarget) && (
+                <span className="seat-meta-actions">
+                  {!isSelf && onToggleMuteSoundboard && (
+                    <button
+                      type="button"
+                      className={`seat-sound-btn ${isSoundMutedByMe ? 'muted' : ''}`}
+                      title={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
+                      aria-label={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
+                      aria-pressed={isSoundMutedByMe}
+                      onClick={() => onToggleMuteSoundboard(player.playerId)}
+                    >
+                      <SpeakerIcon muted={isSoundMutedByMe} />
+                    </button>
+                  )}
+                  {canKickTarget && (
+                    <button
+                      type="button"
+                      className={`seat-kick-btn ${isConfirmingKick ? 'confirm' : ''}`}
+                      title={text.room.kickPlayerTitle(player.displayName)}
+                      onClick={() => {
+                        if (isConfirmingKick) {
+                          setConfirmKickId(null)
+                          onKickPlayer?.(player.playerId)
+                        } else {
+                          setConfirmKickId(player.playerId)
+                        }
+                      }}
+                    >
+                      {isConfirmingKick ? text.room.kickConfirmButton : text.room.kickButton}
+                    </button>
+                  )}
+                </span>
               )}
             </div>
           </article>
@@ -1263,7 +1283,7 @@ function SeatGrid({
   )
 }
 
-function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, soundboardClips, clipVolumes, mutedSoundboardIds, isPaused, onToggleMuteSoundboard, onPauseResume, onCancelAfk, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onCancelAfk: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
+function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, soundboardClips, clipVolumes, mutedSoundboardIds, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
   const play = room.round?.lastPlay
   const history = room.round?.playHistory ?? []
   const playerNames = useMemo(
@@ -1566,11 +1586,6 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                     <span className="your-turn-dot" aria-hidden="true" />
                     {text.room.yourTurnCallout}
                   </span>
-                )}
-                {selfPlayer?.afk && selfPlayer.roundStatus === 'active' && (
-                  <button type="button" className="hand-afk-btn" onClick={onCancelAfk}>
-                    <span>{text.room.afkStatus} · {text.room.cancelAfkButton}</span>
-                  </button>
                 )}
                 {handMode !== 'hidden' && <span className="hand-hint">{text.room.dragReorderHint}</span>}
                 {(() => {

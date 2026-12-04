@@ -528,13 +528,20 @@ input:focus {
   font-size: .73rem;
 }
 
+.seat-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
 .seat-meta {
   margin-left: auto;
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -544,9 +551,16 @@ input:focus {
   gap: 6px;
 }
 
+.seat-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
 .seat-sound-btn {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   display: inline-grid;
   place-items: center;
@@ -2024,22 +2038,94 @@ input:focus {
   text-transform: uppercase;
 }
 
-.hand-afk-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(224, 159, 78, .68);
-  background: rgba(224, 159, 78, .22);
-  color: #ffd89b;
-  font: 600 .7rem 'DM Mono', monospace;
-  transition: background-color .15s ease, border-color .15s ease;
+.afk-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(8, 15, 18, .76);
+  backdrop-filter: blur(6px);
+  box-shadow: inset 0 0 110px rgba(224, 159, 78, .22);
+  animation: afkEdgeBlink 1.5s ease-in-out infinite alternate;
 }
 
-.hand-afk-btn:hover {
-  border-color: #f6d58f;
-  background: rgba(224, 159, 78, .36);
+.afk-confirm-card {
+  width: min(420px, 100%);
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 28px 26px;
+  text-align: center;
+  border-color: rgba(224, 159, 78, .7);
+  background: linear-gradient(155deg, rgba(25, 34, 34, .97) 0%, rgba(15, 25, 28, .98) 100%);
+  box-shadow:
+    0 0 0 4px rgba(224, 159, 78, .18),
+    0 24px 60px rgba(0, 0, 0, .55);
+}
+
+.afk-confirm-card h2 {
+  margin: 0;
+  font-size: 1.55rem;
+  color: #ffe3b8;
+}
+
+.afk-confirm-card p {
+  margin: 0 0 6px;
+  font-size: .88rem;
+  line-height: 1.5;
+}
+
+.afk-blink-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(224, 159, 78, .65);
+  background: rgba(224, 159, 78, .16);
+  color: #ffd89b;
+  font: 700 .72rem 'DM Mono', monospace;
+  letter-spacing: .08em;
+}
+
+.afk-blink-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f5b358;
+  box-shadow: 0 0 12px #f5b358;
+  animation: yourTurnPulse .95s ease-in-out infinite;
+}
+
+.afk-resume-btn {
+  width: 100%;
+  padding: 13px 22px;
+  font-size: .98rem;
+  font-weight: 700;
+  box-shadow: 0 0 0 3px rgba(223, 182, 110, .28), 0 10px 24px rgba(0, 0, 0, .35);
+  animation: afkButtonBlink 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes afkEdgeBlink {
+  from {
+    box-shadow: inset 0 0 80px rgba(224, 159, 78, .12);
+  }
+  to {
+    box-shadow: inset 0 0 130px rgba(224, 159, 78, .3);
+  }
+}
+
+@keyframes afkButtonBlink {
+  from {
+    transform: scale(1);
+    box-shadow: 0 0 0 2px rgba(223, 182, 110, .22), 0 10px 24px rgba(0, 0, 0, .35);
+  }
+  to {
+    transform: scale(1.02);
+    box-shadow: 0 0 0 6px rgba(223, 182, 110, .38), 0 12px 30px rgba(223, 182, 110, .25);
+  }
 }
 
 .hand-heading h3 {
@@ -2282,6 +2368,9 @@ input:focus {
   .your-turn-screen-overlay,
   .your-turn-screen-card,
   .your-turn-dot,
+  .afk-confirm-overlay,
+  .afk-blink-dot,
+  .afk-resume-btn,
   .thrown-card,
   .drawer-panel,
   .seat-card.active-turn::before,
