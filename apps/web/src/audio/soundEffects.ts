@@ -100,7 +100,7 @@ function getMediaOutputNode(ctx: AudioContext): AudioNode {
 
 function getNoiseBuffer(ctx: AudioContext): AudioBuffer {
   if (noiseBuffer && noiseBuffer.sampleRate === ctx.sampleRate) return noiseBuffer
-  const length = Math.floor(ctx.sampleRate * 0.25)
+  const length = Math.floor(ctx.sampleRate * 1.25)
   const buffer = ctx.createBuffer(1, length, ctx.sampleRate)
   const data = buffer.getChannelData(0)
   for (let index = 0; index < length; index += 1) {
@@ -395,22 +395,50 @@ function playTone(
   osc.stop(start + duration + 0.015)
 }
 
-/** Rapid riffle flutter while cards are being shuffled before dealing. */
+/** Authentic 4-stage casino shuffle foley (~1.34s): split on felt -> thumb riffle -> bridge waterfall -> square-up tap. */
 export function playShuffleRiffleSound(): void {
-  const riffleCount = 9
-  for (let index = 0; index < riffleCount; index += 1) {
-    const delay = index * 0.058
-    const freq = 1650 + (index % 4) * 260
-    playNoiseBurst(0.036, freq, 2.4, 0.095, delay)
-    playTone('triangle', 220 + (index % 3) * 35, 130, 0.032, 0.025, delay)
+  if (muted || volumePercent <= 0) return
+
+  // 1. Cut & split deck onto felt (0.00s - 0.30s)
+  playNoiseBurst(0.17, 1280, 1.35, 0.085, 0.02)
+  playTone('sine', 148, 56, 0.085, 0.11, 0.18)
+  playNoiseBurst(0.048, 860, 1.6, 0.085, 0.18)
+  playTone('sine', 156, 60, 0.085, 0.11, 0.25)
+  playNoiseBurst(0.048, 940, 1.6, 0.085, 0.25)
+
+  // 2. Thumb riffle interleave (0.37s - 0.85s): accelerating linen card snaps
+  const riffleOffsets = [0.37, 0.425, 0.47, 0.508, 0.542, 0.573, 0.602, 0.63, 0.658, 0.688, 0.72, 0.756, 0.796, 0.842]
+  riffleOffsets.forEach((delay, idx) => {
+    const progress = idx / (riffleOffsets.length - 1)
+    const snapFreq = 1520 + progress * 1420 + (idx % 2) * 130
+    const gain = 0.095 + Math.sin(progress * Math.PI) * 0.065
+    playNoiseBurst(0.034, snapFreq, 2.5, gain, delay)
+    playTone('triangle', 235 + progress * 110, 122, 0.028, 0.032, delay)
+  })
+
+  // 3. Casino waterfall bridge cascade (0.91s - 1.17s)
+  playNoiseBurst(0.25, 960, 0.85, 0.115, 0.92)
+  const bridgeCount = 16
+  for (let i = 0; i < bridgeCount; i += 1) {
+    const progress = i / (bridgeCount - 1)
+    const delay = 0.91 + i * 0.0155
+    const flutterFreq = 2250 + progress * 1350
+    playNoiseBurst(0.024, flutterFreq, 2.9, 0.075 + (1 - Math.abs(progress - 0.5)) * 0.04, delay)
   }
+
+  // 4. Crisp double square-up tap on table before dealing (1.22s - 1.31s)
+  playTone('triangle', 188, 68, 0.075, 0.13, 1.22)
+  playNoiseBurst(0.042, 1420, 1.9, 0.12, 1.22)
+  playTone('triangle', 205, 76, 0.07, 0.11, 1.29)
+  playNoiseBurst(0.038, 1580, 2.0, 0.1, 1.29)
 }
 
-/** Crisp card flick sound when dealing a card onto the hand. */
+/** Crisp card slide-and-snap flick when dealing a card from the deck onto the hand. */
 export function playDealSound(pitchOffset = 0): void {
-  const centerFreq = 1900 + (pitchOffset % 5) * 140
-  playNoiseBurst(0.055, centerFreq, 2.2, 0.14)
-  playTone('triangle', 320 + (pitchOffset % 4) * 25, 160, 0.04, 0.03)
+  const centerFreq = 1980 + (pitchOffset % 6) * 135
+  playNoiseBurst(0.052, centerFreq, 2.1, 0.145)
+  playNoiseBurst(0.024, centerFreq + 950, 3.1, 0.06, 0.012)
+  playTone('triangle', 330 + (pitchOffset % 4) * 24, 155, 0.038, 0.032)
 }
 
 /** Subtle tactile tick when selecting or deselecting a card. */
@@ -526,21 +554,31 @@ function startYourTurnVoice(ctx: AudioContext, buffer: AudioBuffer, delaySeconds
 /** Crisp cue chime + spoken "It's your turn!" voice when it becomes the player's turn. */
 export function playYourTurnSound(delaySeconds = 0): void {
   if (muted || volumePercent <= 0) return
-  playTone('sine', 523.25, 523.25, 0.11, 0.045, delaySeconds)
-  playTone('sine', 659.25, 659.25, 0.15, 0.055, delaySeconds + 0.075)
-
   const ctx = getAudioContext()
   if (!ctx) return
-  if (yourTurnVoiceBuffer) {
-    startYourTurnVoice(ctx, yourTurnVoiceBuffer, delaySeconds + 0.06)
+
+  const trigger = (extraDelay = 0) => {
+    if (muted || volumePercent <= 0) return
+    const d = delaySeconds + extraDelay
+    playTone('sine', 523.25, 523.25, 0.11, 0.045, d)
+    playTone('sine', 659.25, 659.25, 0.15, 0.055, d + 0.075)
+    if (yourTurnVoiceBuffer) {
+      startYourTurnVoice(ctx, yourTurnVoiceBuffer, d + 0.06)
+      return
+    }
+    void preloadYourTurnVoice().then((buffer) => {
+      if (!buffer || muted || volumePercent <= 0) return
+      const freshCtx = getAudioContext()
+      if (!freshCtx) return
+      startYourTurnVoice(freshCtx, buffer, 0)
+    })
+  }
+
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(() => trigger(0)).catch(() => {})
     return
   }
-  void preloadYourTurnVoice().then((buffer) => {
-    if (!buffer || muted || volumePercent <= 0) return
-    const freshCtx = getAudioContext()
-    if (!freshCtx) return
-    startYourTurnVoice(freshCtx, buffer, 0)
-  })
+  trigger(0)
 }
 
 /** Subtle soft cue when the active turn shifts to another player. */
@@ -571,23 +609,134 @@ export function playTurnTimeoutSound(): void {
   playTone('triangle', 329.63, 246.94, 0.18, 0.085, 0.11)
 }
 
-/** Distinct descending "lose" cadence when a round ends with a loser. */
-export function playRoundLoseSound(delaySeconds = 0): void {
-  playTone('triangle', 349.23, 349.23, 0.16, 0.095, delaySeconds)
-  playTone('triangle', 329.63, 329.63, 0.16, 0.095, delaySeconds + 0.14)
-  playTone('triangle', 311.13, 311.13, 0.18, 0.095, delaySeconds + 0.28)
-  playTone('triangle', 293.66, 220, 0.42, 0.105, delaySeconds + 0.44)
+function playFilteredHorn(
+  startFreq: number,
+  endFreq: number,
+  duration: number,
+  gainPeak: number,
+  delay = 0,
+  cutoffHz = 1350
+): void {
+  if (muted || volumePercent <= 0) return
+  const ctx = getAudioContext()
+  if (!ctx) return
+
+  const start = ctx.currentTime + delay
+  const oscSaw = ctx.createOscillator()
+  const oscTri = ctx.createOscillator()
+  oscSaw.type = 'sawtooth'
+  oscTri.type = 'triangle'
+  oscSaw.frequency.setValueAtTime(startFreq, start)
+  oscTri.frequency.setValueAtTime(startFreq * 0.5, start)
+  if (endFreq !== startFreq) {
+    oscSaw.frequency.exponentialRampToValueAtTime(Math.max(24, endFreq), start + duration)
+    oscTri.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq * 0.5), start + duration)
+  }
+
+  const filter = ctx.createBiquadFilter()
+  filter.type = 'lowpass'
+  filter.frequency.setValueAtTime(cutoffHz, start)
+  filter.frequency.exponentialRampToValueAtTime(Math.max(260, cutoffHz * 0.55), start + duration)
+  filter.Q.setValueAtTime(1.4, start)
+
+  const gain = ctx.createGain()
+  gain.gain.setValueAtTime(0.0001, start)
+  gain.gain.linearRampToValueAtTime(Math.max(0.0002, gainPeak), start + 0.022)
+  gain.gain.setValueAtTime(Math.max(0.0002, gainPeak * 0.86), start + Math.max(0.03, duration * 0.65))
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + duration)
+
+  const triGain = ctx.createGain()
+  triGain.gain.setValueAtTime(0.6, start)
+
+  oscSaw.connect(filter)
+  oscTri.connect(triGain)
+  triGain.connect(filter)
+  filter.connect(gain)
+  gain.connect(getOutputNode(ctx))
+
+  oscSaw.start(start)
+  oscTri.start(start)
+  oscSaw.stop(start + duration + 0.02)
+  oscTri.stop(start + duration + 0.02)
 }
 
-/** Chord or lose cadence when a round ends. */
+/** Full-screen bomb drop whistle + cinematic explosion boom & crackling debris. */
+export function playBombExplosionSound(): void {
+  if (muted || volumePercent <= 0) return
+  // Incoming bomb whistle + fuse sizzle (0.00s - 0.36s)
+  playTone('sine', 1120, 245, 0.36, 0.085, 0)
+  playNoiseBurst(0.32, 3400, 3.2, 0.045, 0.02)
+
+  // Detonation impact at 0.36s: sub-bass shockwave + mid crunch + broadband blast roar
+  const boomAt = 0.36
+  playTone('sine', 148, 28, 0.95, 0.34, boomAt)
+  playTone('triangle', 210, 38, 0.68, 0.24, boomAt)
+  playTone('sawtooth', 120, 34, 0.45, 0.14, boomAt + 0.015)
+  playNoiseBurst(0.22, 1150, 0.7, 0.34, boomAt)
+  playNoiseBurst(0.75, 340, 0.65, 0.28, boomAt + 0.03)
+  playNoiseBurst(1.05, 165, 0.8, 0.22, boomAt + 0.1)
+
+  // Falling shrapnel / ember crackles
+  const crackleTimes = [0.62, 0.74, 0.89, 1.04, 1.22]
+  crackleTimes.forEach((offset, idx) => {
+    playNoiseBurst(0.08, 2100 + (idx % 3) * 520, 2.4, 0.075, offset)
+  })
+}
+
+/** Dramatic game-over defeat horn & timpani sting when the round ends with a loser. */
+export function playRoundLoseSound(delaySeconds = 0): void {
+  // Opening low timpani hit
+  playTone('sine', 124, 49, 0.38, 0.18, delaySeconds)
+  playNoiseBurst(0.09, 420, 1.4, 0.09, delaySeconds)
+
+  // Descending "wah-wah-wah-waaaah" muted brass cadence
+  playFilteredHorn(392.0, 382.0, 0.22, 0.105, delaySeconds + 0.04, 1400)     // G4
+  playFilteredHorn(369.99, 359.0, 0.22, 0.105, delaySeconds + 0.27, 1320)    // F#4
+  playFilteredHorn(349.23, 338.0, 0.24, 0.11, delaySeconds + 0.50, 1240)     // F4
+  playFilteredHorn(329.63, 233.08, 0.78, 0.13, delaySeconds + 0.76, 1080)    // E4 sliding down to Bb3
+  playTone('triangle', 164.81, 116.54, 0.82, 0.12, delaySeconds + 0.76)      // Low harmony tail
+}
+
+/** Celebratory round-finale fanfare for winners, or defeat horn cadence for the loser. */
 export function playRoundCompleteSound(won: boolean, delaySeconds = 0): void {
   if (won) {
-    playTone('triangle', 523.25, 523.25, 0.18, 0.08, delaySeconds)
-    playTone('triangle', 659.25, 659.25, 0.18, 0.08, delaySeconds + 0.09)
-    playTone('triangle', 783.99, 783.99, 0.28, 0.09, delaySeconds + 0.18)
+    // Festive casino finale fanfare + warm major chord sustain (distinct from turn/card cues)
+    playTone('sine', 130.81, 130.81, 0.24, 0.11, delaySeconds)               // C3 bass anchor
+    playFilteredHorn(523.25, 523.25, 0.15, 0.085, delaySeconds, 1900)        // C5
+    playFilteredHorn(659.25, 659.25, 0.15, 0.085, delaySeconds + 0.12, 2000) // E5
+    playFilteredHorn(783.99, 783.99, 0.16, 0.09, delaySeconds + 0.24, 2100)  // G5
+    playFilteredHorn(1046.5, 1046.5, 0.68, 0.11, delaySeconds + 0.38, 2400)  // C6 finale
+
+    // Warm sustaining major chord + bell shimmer at peak
+    playTone('triangle', 261.63, 261.63, 0.72, 0.09, delaySeconds + 0.38)    // C4
+    playTone('triangle', 523.25, 523.25, 0.68, 0.075, delaySeconds + 0.38)   // C5
+    playTone('sine', 659.25, 659.25, 0.68, 0.07, delaySeconds + 0.4)         // E5
+    playTone('sine', 783.99, 783.99, 0.68, 0.07, delaySeconds + 0.42)        // G5
+    playTone('sine', 1567.98, 1567.98, 0.48, 0.04, delaySeconds + 0.42)      // G6 sparkle
+    playNoiseBurst(0.24, 4200, 2.2, 0.04, delaySeconds + 0.38)               // Cymbal shimmer
     return
   }
   playRoundLoseSound(delaySeconds)
+}
+
+/** Royal card-clash swoosh + ascending golden harp/brass chime when Warisan is won or transferred. */
+export function playWarisanWinSound(wonBySubmission = true, isSelfWinner = false): void {
+  if (muted || volumePercent <= 0) return
+  if (!wonBySubmission) {
+    // Gentle double bell when warisan passes without submissions
+    playTone('triangle', 440, 440, 0.16, 0.065, 0)
+    playTone('sine', 659.25, 659.25, 0.28, 0.075, 0.1)
+    return
+  }
+
+  // Card clash snap + royal D-major ascending chime (D5 -> F#5 -> A5 -> D6)
+  playNoiseBurst(0.08, 1750, 1.8, 0.14, 0)
+  playTone('triangle', 146.83, 146.83, 0.35, 0.1, 0.04)                   // D3 anchor
+  playFilteredHorn(587.33, 587.33, 0.14, 0.08, 0.05, 1950)                // D5
+  playFilteredHorn(739.99, 739.99, 0.14, 0.085, 0.14, 2100)               // F#5
+  playFilteredHorn(880.0, 880.0, 0.16, 0.09, 0.23, 2250)                  // A5
+  playFilteredHorn(1174.66, 1174.66, 0.46, isSelfWinner ? 0.11 : 0.085, 0.33, 2500) // D6 crown
+  playTone('sine', 1760.0, 1760.0, 0.36, isSelfWinner ? 0.05 : 0.035, 0.36)         // A6 sparkle
 }
 
 const decodedClipCache = new Map<string, AudioBuffer>()

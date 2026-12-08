@@ -30,6 +30,28 @@ export interface PlayRecord {
   autoContinue?: boolean
   autoPlayed?: boolean
   bombedPlayerId?: string
+  inheritanceWin?: boolean
+}
+
+export interface InheritanceContenderSummary {
+  playerId: string
+  displayName: string
+  cardCount: number
+  isWinner: boolean
+}
+
+export interface InheritanceResult {
+  id: string
+  roundNumber: number
+  resolvedAt: number
+  fromPlayerId: string | null
+  fromDisplayName: string
+  inheritedCards: Card[]
+  winnerPlayerId: string | null
+  winnerDisplayName: string
+  wonBySubmission: boolean
+  winningCards: Card[]
+  contenders: InheritanceContenderSummary[]
 }
 
 export interface RoomSettings {
@@ -82,6 +104,9 @@ export interface RoundSnapshot {
   bombWindowDeadline: number | null
   winnerReason: string | null
   paused?: boolean
+  dealtHands?: Record<string, Card[]>
+  remainingHands?: Record<string, Card[]>
+  lastInheritanceResult?: InheritanceResult | null
 }
 
 export interface PublicRoomState {
@@ -101,5 +126,6 @@ export interface PrivateRoomState {
   seatCode: string
   hand: Card[]
   submittedInheritanceCards?: Card[]
+  spectatorHands?: Record<string, Card[]>
   reconnectToken: string
 }

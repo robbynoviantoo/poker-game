@@ -156,6 +156,10 @@ const app = new Elysia()
         if (!connection?.playerId || !connection.joinCode) throw new Error('Join or create a room first')
         const activeRoom = rooms.get(connection.joinCode)
         activeRoom.handle(connection.playerId, message)
+        if (message.type === 'leaveRoom') {
+          connections.set(ws.id, { playerId: '', joinCode: '' })
+          if (!activeRoom.isClosed()) broadcastRoomList()
+        }
         if (activeRoom.isClosed()) {
           for (const [socketId, conn] of connections.entries()) {
             if (conn.joinCode === connection.joinCode) {

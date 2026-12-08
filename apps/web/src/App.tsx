@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type PrivateRoomState, type PublicRoomState, type RoomListItem } from '@pokeran/game'
+import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
 import {
   decodeAudioFile,
@@ -12,6 +12,7 @@ import {
   isBacksoundEnabled,
   isSoundMuted,
   playAudioSlice,
+  playBombExplosionSound,
   playCardHoverSound,
   playCardSelectSound,
   playCardsPlayedSound,
@@ -26,6 +27,7 @@ import {
   playSoundboardClip,
   playTurnTimeoutSound,
   playTurnWarningSound,
+  playWarisanWinSound,
   playYourTurnSound,
   setBacksoundEnabled,
   setBacksoundVolume,
@@ -69,8 +71,10 @@ type HomeMode = 'create' | 'rooms'
 type LeaderboardEntry = { playerId: string; displayName: string; rounds: number; wins: number; losses: number }
 type SoundboardClip = { id: string; name: string; mimeType: string; durationSeconds: number; volumePercent?: number; createdAt: number }
 type FloatingReaction = { id: string; kind: 'emote' | 'soundboard'; playerId: string; displayName: string; label: string; offsetX: number; driftX: number }
+type BombBlastState = { key: string; bomberName: string; victimName: string; isVictim: boolean; cards: Card[] }
 
 const QUICK_EMOTES = ['😂', '🔥', '😎', '😱', '😭', '👏', '💣', '👑'] as const
+const SHUFFLE_LEAD_MS = 1360
 
 function getApiBaseUrl(): string {
   const wsPort = import.meta.env.VITE_WS_PORT ?? (import.meta.env.DEV ? '3000' : '')
@@ -110,8 +114,10 @@ export default function App() {
   const [clipVolumes, setClipVolumes] = useState<Record<string, number>>(() => getAllClipVolumes())
   const [mutedSoundboardIds, setMutedSoundboardIds] = useState<string[]>(() => getMutedSoundboardPlayerIds())
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([])
-  const [dealingState, setDealingState] = useState<{ key: string; cardCount: number; openingTurn: boolean } | null>(null)
+  const [dealingState, setDealingState] = useState<{ key: string; cardCount: number; openingTurn: boolean; stage: 'shuffling' | 'dealing' } | null>(null)
   const [pokerFireBurst, setPokerFireBurst] = useState<{ key: string; cards: Card[]; playerId: string; playedAt: number } | null>(null)
+  const [bombBlast, setBombBlast] = useState<BombBlastState | null>(null)
+  const [warisanNotice, setWarisanNotice] = useState<InheritanceResult | null>(null)
   const [turnSplash, setTurnSplash] = useState<{ key: string; mode: string } | null>(null)
   const apiBaseUrl = useMemo(() => getApiBaseUrl(), [])
   const roomRef = useRef<PrivateRoomState | null>(null)
@@ -124,6 +130,8 @@ export default function App() {
   const animatedRoundsRef = useRef<Set<string>>(new Set())
   const lastWarnedTurnRef = useRef<string | null>(null)
   const autoSkipKeyRef = useRef<string | null>(null)
+  const leavingJoinCodeRef = useRef<string | null>(null)
+  const bombModalTimerRef = useRef<number | null>(null)
   const prevSnapshotRef = useRef<{
     roomId: string
     status: PublicRoomState['status']
@@ -169,6 +177,42 @@ export default function App() {
     }
   }, [])
 
+  function exitRoomToHome(bannerError: string, closedJoinCode?: string, wsClient: WebSocket | null = socket) {
+    clearSession()
+    setRoom(null)
+    setLeaderboard([])
+    setSelectedCards([])
+    setQueuedSkip(false)
+    setDeclinedBombKey(null)
+    setRoundResultModalOpen(false)
+    setLeaderboardDrawerOpen(false)
+    setSettingsOpen(false)
+    if (bombModalTimerRef.current !== null) {
+      window.clearTimeout(bombModalTimerRef.current)
+      bombModalTimerRef.current = null
+    }
+    setDealingState(null)
+    setPokerFireBurst(null)
+    setBombBlast(null)
+    setWarisanNotice(null)
+    setFloatingReactions([])
+    const url = new URL(window.location.href)
+    const urlRoom = url.searchParams.get('room')?.trim() ?? ''
+    if (urlRoom && (!closedJoinCode || urlRoom === closedJoinCode)) {
+      url.searchParams.delete('room')
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+    }
+    if (!urlRoom || (closedJoinCode && urlRoom === closedJoinCode)) {
+      setInviteRoomCode('')
+      setJoinCode('')
+    }
+    setView('home')
+    setError(bannerError)
+    if (wsClient?.readyState === WebSocket.OPEN) {
+      wsClient.send(JSON.stringify({ type: 'listRooms' }))
+    }
+  }
+
   useEffect(() => {
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     // dev: Vite (5173) + server (3000); production: server serves the web build, so same origin
@@ -181,32 +225,7 @@ export default function App() {
     let disposed = false
 
     const resetToHome = (bannerError: string, closedJoinCode?: string) => {
-      clearSession()
-      setRoom(null)
-      setLeaderboard([])
-      setSelectedCards([])
-      setQueuedSkip(false)
-      setDeclinedBombKey(null)
-      setRoundResultModalOpen(false)
-      setLeaderboardDrawerOpen(false)
-      setDealingState(null)
-      setPokerFireBurst(null)
-      setFloatingReactions([])
-      const url = new URL(window.location.href)
-      const urlRoom = url.searchParams.get('room')?.trim() ?? ''
-      if (urlRoom && (!closedJoinCode || urlRoom === closedJoinCode)) {
-        url.searchParams.delete('room')
-        window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
-      }
-      if (!urlRoom || (closedJoinCode && urlRoom === closedJoinCode)) {
-        setInviteRoomCode('')
-        setJoinCode('')
-      }
-      setView('home')
-      setError(bannerError)
-      if (activeWs?.readyState === WebSocket.OPEN) {
-        activeWs.send(JSON.stringify({ type: 'listRooms' }))
-      }
+      exitRoomToHome(bannerError, closedJoinCode, activeWs)
     }
 
     const connect = () => {
@@ -241,6 +260,9 @@ export default function App() {
           setRooms(message.payload ?? [])
         } else if (message.type === 'roomSnapshot') {
           const snapshot = message.payload as PrivateRoomState
+          if (leavingJoinCodeRef.current && snapshot.public.joinCode === leavingJoinCodeRef.current) {
+            return
+          }
           if (snapshot.public.status === 'closed') {
             resetToHome(text.errors.roomClosed, snapshot.public.joinCode)
             return
@@ -284,6 +306,17 @@ export default function App() {
           }, 2750)
         } else if (message.type === 'turnTimeout') {
           playTurnTimeoutSound()
+        } else if (message.type === 'inheritanceResolved') {
+          const result = message.payload as InheritanceResult
+          if (result && result.id) {
+            const selfId = roomRef.current?.playerId ?? ''
+            const isSelfWinner = Boolean(selfId && result.winnerPlayerId === selfId)
+            setWarisanNotice(result)
+            playWarisanWinSound(result.wonBySubmission, isSelfWinner)
+            window.setTimeout(() => {
+              setWarisanNotice((current) => (current?.id === result.id ? null : current))
+            }, 2850)
+          }
         } else if (message.type === 'actionRejected') {
           const code = message.payload?.code
           if (code === 'SESSION_INVALID') {
@@ -300,6 +333,10 @@ export default function App() {
           resetToHome(text.errors.roomClosed, closedCode)
         } else if (message.type === 'playerKicked') {
           resetToHome(text.errors.playerKicked, roomRef.current?.public.joinCode)
+        } else if (message.type === 'roomLeft') {
+          leavingJoinCodeRef.current = null
+          const leftCode = typeof message.payload?.joinCode === 'string' ? message.payload.joinCode : roomRef.current?.public.joinCode
+          resetToHome('', leftCode)
         }
       }
     }
@@ -326,12 +363,23 @@ export default function App() {
 
   function createRoom() {
     if (!playerName.trim()) return setError(text.errors.playerNameRequired)
+    leavingJoinCodeRef.current = null
     send('createRoom', { playerName, deckCount: Number(deckCount || 0), idleTimeoutSeconds: Number(idleTimeoutSeconds || 0), loseOnLastCardTwo })
   }
 
   function joinRoom(roomCode = joinCode) {
     if (!playerName.trim() || !roomCode.trim()) return setError(text.errors.joinFieldsRequired)
+    leavingJoinCodeRef.current = null
     send('joinRoom', { joinCode: roomCode, playerName })
+  }
+
+  function leaveRoom() {
+    const currentCode = roomRef.current?.public.joinCode
+    leavingJoinCodeRef.current = currentCode ?? null
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'leaveRoom' }))
+    }
+    exitRoomToHome('', currentCode, socket)
   }
 
   async function copyInviteLink() {
@@ -403,7 +451,17 @@ export default function App() {
   const inheritanceSeconds = !isPaused && publicRoom?.round?.inheritanceDeadline ? Math.max(0, Math.ceil((publicRoom.round.inheritanceDeadline - now) / 1000)) : null
   const bombWindowSeconds = !isPaused && publicRoom?.round?.bombWindowDeadline ? Math.max(0, Math.ceil((publicRoom.round.bombWindowDeadline - now) / 1000)) : null
   const currentRoundKey = publicRoom?.round ? `${publicRoom.roomId}:${publicRoom.round.roundNumber}` : null
-  const isDealing = Boolean(currentRoundKey && dealingState?.key === currentRoundKey)
+  const willStartFreshDeal = Boolean(
+    currentRoundKey
+    && publicRoom?.status === 'inRound'
+    && !animatedRoundsRef.current.has(currentRoundKey)
+    && !publicRoom.round?.lastPlay
+    && (publicRoom.round?.playHistory.length ?? 0) === 0
+    && (publicRoom.round?.finishedOrder.length ?? 0) === 0
+    && (publicRoom.round?.passedPlayerIds.length ?? 0) === 0
+    && (room?.hand.length ?? 0) > 0
+  )
+  const isDealing = Boolean((currentRoundKey && dealingState?.key === currentRoundKey) || willStartFreshDeal)
   const turnSplashMode = publicRoom?.round?.turnMode === 'lead' ? text.room.leadMode : text.room.respondMode
   const activeTurnSplashKey = Boolean(
     publicRoom?.status === 'inRound'
@@ -419,8 +477,14 @@ export default function App() {
   useEffect(() => {
     if (!room) {
       prevSnapshotRef.current = null
+      if (bombModalTimerRef.current !== null) {
+        window.clearTimeout(bombModalTimerRef.current)
+        bombModalTimerRef.current = null
+      }
       setDealingState(null)
       setPokerFireBurst(null)
+      setBombBlast(null)
+      setWarisanNotice(null)
       setRoundResultModalOpen(false)
       setLeaderboardDrawerOpen(false)
       return
@@ -442,15 +506,21 @@ export default function App() {
       if (!round?.lastPlay && playCount === 0 && round?.finishedOrder.length === 0 && passedCount === 0 && room.hand.length > 0) {
         triggeredFreshDeal = true
         setSelectedCards([])
-        setDealingState({ key: roundKey, cardCount: room.hand.length, openingTurn: Boolean(playerTurnActive) })
+        setDealingState({ key: roundKey, cardCount: room.hand.length, openingTurn: Boolean(playerTurnActive), stage: 'shuffling' })
       }
     }
 
     const prev = prevSnapshotRef.current
     if (prev && prev.roomId === pub.roomId) {
       if (roundNum !== prev.roundNumber) {
+        if (bombModalTimerRef.current !== null) {
+          window.clearTimeout(bombModalTimerRef.current)
+          bombModalTimerRef.current = null
+        }
         setSelectedCards([])
         setPokerFireBurst(null)
+        setBombBlast(null)
+        setWarisanNotice(null)
       } else {
         const selectableIds = new Set(room.hand.filter((card) => card.playable !== false).map((card) => card.id))
         setSelectedCards((prevSelected) => {
@@ -459,13 +529,34 @@ export default function App() {
         })
       }
       let actionSoundPlayed = false
+      let bombTriggeredThisUpdate = false
       const hasNewPlay = roundNum === prev.roundNumber
         ? playCount > prev.playCount || Boolean(playedAt && playedAt !== prev.playedAt)
         : playCount > 0
       if (hasNewPlay && latestPlay) {
+        if (!latestPlay.inheritanceWin) {
+          setWarisanNotice(null)
+        }
         const isBomb = Boolean(latestPlay.combination.isBomb)
         const isPoker = !isBomb && latestPlay.combination.highRank === '2'
-        if (isPoker) {
+        if (isBomb) {
+          bombTriggeredThisUpdate = true
+          const victimId = latestPlay.bombedPlayerId ?? round?.loserPlayerId ?? ''
+          const bomberName = pub.players.find((p) => p.playerId === latestPlay.playerId)?.displayName ?? 'Pemain'
+          const victimName = pub.players.find((p) => p.playerId === victimId)?.displayName ?? 'Pemain'
+          const blastKey = `${pub.roomId}:${roundNum}:${latestPlay.playedAt}`
+          setBombBlast({
+            key: blastKey,
+            bomberName,
+            victimName,
+            isVictim: victimId === room.playerId,
+            cards: latestPlay.cards
+          })
+          window.setTimeout(() => {
+            setBombBlast((current) => (current?.key === blastKey ? null : current))
+          }, 3200)
+          playBombExplosionSound()
+        } else if (isPoker) {
           const burstKey = `${latestPlay.playerId}-${latestPlay.playedAt}`
           setPokerFireBurst({ key: burstKey, cards: latestPlay.cards, playerId: latestPlay.playerId, playedAt: latestPlay.playedAt })
           window.setTimeout(() => {
@@ -476,9 +567,9 @@ export default function App() {
         const isOpponentPoker = isPoker && latestPlay.playerId !== room.playerId
         if (isOpponentPoker) {
           playPokerGrandSound()
-        } else if (!isPoker) {
-          playCardsPlayedSound(isBomb)
-        } else {
+        } else if (!isPoker && !isBomb) {
+          playCardsPlayedSound(false)
+        } else if (isPoker) {
           playCardsPlayedSound(false)
         }
         actionSoundPlayed = true
@@ -488,24 +579,55 @@ export default function App() {
       }
 
       if (pub.status !== 'betweenRounds') {
+        if (bombModalTimerRef.current !== null) {
+          window.clearTimeout(bombModalTimerRef.current)
+          bombModalTimerRef.current = null
+        }
         setRoundResultModalOpen(false)
       }
       if (pub.status === 'betweenRounds' && prev.status === 'inRound') {
         if (socket?.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'getRoomLeaderboard' }))
         }
-        const delay = round?.winnerReason === 'bombed' ? 0.25 : 0
-        if (round?.winnerReason === 'bombed') {
-          playCardsPlayedSound(true)
+        const endedByBomb = round?.winnerReason === 'bombed'
+        if (endedByBomb && !bombTriggeredThisUpdate) {
+          const bombEntry = [...history].reverse().find((entry) => entry.combination.isBomb || entry.bombedPlayerId)
+          const victimId = bombEntry?.bombedPlayerId ?? round?.loserPlayerId ?? ''
+          const bomberName = pub.players.find((p) => p.playerId === bombEntry?.playerId)?.displayName ?? 'Pemain'
+          const victimName = pub.players.find((p) => p.playerId === victimId)?.displayName ?? 'Pemain'
+          const blastKey = `${pub.roomId}:${roundNum}:bombed`
+          setBombBlast({
+            key: blastKey,
+            bomberName,
+            victimName,
+            isVictim: victimId === room.playerId,
+            cards: bombEntry?.cards ?? []
+          })
+          window.setTimeout(() => {
+            setBombBlast((current) => (current?.key === blastKey ? null : current))
+          }, 3200)
+          playBombExplosionSound()
         }
+        const fanfareDelay = endedByBomb ? 1.25 : 0.1
         const isLoser = round?.loserPlayerId === room.playerId
         const isWinner = round?.finishedOrder.includes(room.playerId) || Boolean(round?.autoWinnerIds.includes(room.playerId))
         if (isLoser || !isWinner) {
-          playRoundLoseSound(delay)
+          playRoundLoseSound(fanfareDelay)
         } else {
-          playRoundCompleteSound(true, delay)
+          playRoundCompleteSound(true, fanfareDelay)
         }
-        setRoundResultModalOpen(true)
+        if (bombModalTimerRef.current !== null) {
+          window.clearTimeout(bombModalTimerRef.current)
+          bombModalTimerRef.current = null
+        }
+        if (endedByBomb) {
+          bombModalTimerRef.current = window.setTimeout(() => {
+            bombModalTimerRef.current = null
+            setRoundResultModalOpen(true)
+          }, 2100)
+        } else {
+          setRoundResultModalOpen(true)
+        }
       } else if (pub.status === 'inRound' && round?.phase === 'playing' && !triggeredFreshDeal) {
         if (playerTurnActive && !prev.canPlay) {
           playYourTurnSound(actionSoundPlayed ? 0.16 : 0)
@@ -581,34 +703,50 @@ export default function App() {
 
   useEffect(() => {
     if (!dealingState) return
-    const { cardCount, openingTurn } = dealingState
-    const shuffleLeadMs = 650
+    const { key, cardCount } = dealingState
+    const shuffleLeadMs = SHUFFLE_LEAD_MS
     const stepMs = Math.min(48, Math.max(18, Math.floor(960 / Math.max(cardCount, 1))))
     const staggerSpanMs = Math.max(0, cardCount - 1) * stepMs
-    const totalDurationMs = shuffleLeadMs + staggerSpanMs + 380
+    const totalDurationMs = shuffleLeadMs + staggerSpanMs + 420
 
     playShuffleRiffleSound()
 
     const soundCount = Math.min(cardCount, 18)
     const timers: number[] = []
+    timers.push(window.setTimeout(() => {
+      setDealingState((current) => (current && current.key === key ? { ...current, stage: 'dealing' } : current))
+    }, shuffleLeadMs - 30))
+
     for (let index = 0; index < soundCount; index += 1) {
       const delay = shuffleLeadMs + (soundCount <= 1 ? 0 : Math.round((index / (soundCount - 1)) * staggerSpanMs))
       timers.push(window.setTimeout(() => playDealSound(index), delay))
     }
 
-    if (openingTurn) {
-      timers.push(window.setTimeout(() => playYourTurnSound(), totalDurationMs + 40))
-    }
-
-    timers.push(window.setTimeout(() => setDealingState(null), totalDurationMs))
+    timers.push(window.setTimeout(() => {
+      setDealingState(null)
+      const latest = roomRef.current
+      const latestRound = latest?.public.round
+      const myStatus = latest?.public.players.find((p) => p.playerId === latest?.playerId)?.roundStatus
+      const isMyTurnNow = Boolean(
+        latest
+        && latest.public.status === 'inRound'
+        && latestRound?.phase === 'playing'
+        && !latestRound.paused
+        && latestRound.activePlayerId === latest.playerId
+        && myStatus === 'active'
+      )
+      if (isMyTurnNow) {
+        playYourTurnSound(0.04)
+      }
+    }, totalDurationMs))
     return () => {
       for (const timerId of timers) window.clearTimeout(timerId)
     }
-  }, [dealingState])
+  }, [dealingState?.key])
 
   useEffect(() => {
     if (!activeTurnSplashKey) {
-      if (!isTurn || isPaused || publicRoom?.status !== 'inRound') {
+      if (isDealing || !isTurn || isPaused || publicRoom?.status !== 'inRound') {
         lastTurnSplashKeyRef.current = null
       }
       setTurnSplash(null)
@@ -621,7 +759,7 @@ export default function App() {
       setTurnSplash((current) => (current?.key === activeTurnSplashKey ? null : current))
     }, 1550)
     return () => window.clearTimeout(timerId)
-  }, [activeTurnSplashKey, isTurn, isPaused, publicRoom?.status, turnSplashMode])
+  }, [activeTurnSplashKey, isDealing, isTurn, isPaused, publicRoom?.status, turnSplashMode])
 
   function handleToggleMutePlayerSoundboard(targetPlayerId: string) {
     setMutedSoundboardIds(toggleMutedSoundboardPlayer(targetPlayerId))
@@ -762,7 +900,7 @@ export default function App() {
   const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
 
   return (
-    <main className={`shell room-shell ${isInRound ? 'in-round' : ''}`}>
+    <main className={`shell room-shell ${isInRound ? 'in-round' : ''} ${bombBlast ? 'bomb-blast-active' : ''}`}>
       <header className="topbar">
         <div>
           <p className="eyebrow">{text.room.eyebrow}</p>
@@ -798,7 +936,8 @@ export default function App() {
           {isHost && publicRoom.status === 'inRound' && (
             <button className="ghost-button restart-button" onClick={() => send('restartRound')} title={text.room.restartRoundHint}>{text.room.restartRoundButton}</button>
           )}
-          {isHost && <button className="danger-button" onClick={() => send('closeRoom')}>{text.room.closeButton}</button>}
+          <button type="button" className={isHost ? 'ghost-button' : 'danger-button'} onClick={leaveRoom}>{text.room.leaveButton}</button>
+          {isHost && <button type="button" className="danger-button" onClick={() => send('closeRoom')}>{text.room.closeButton}</button>}
         </div>
       </header>
       {error && <div className="error-banner">{error}</div>}
@@ -838,6 +977,7 @@ export default function App() {
           queuedSkip={queuedSkip}
           isTurn={isTurn}
           isDealing={isDealing}
+          dealStage={dealingState?.stage ?? 'shuffling'}
           inBombWindow={Boolean(inBombWindow)}
           inInheritance={Boolean(inInheritance)}
           canSetorInheritance={canSetorInheritance}
@@ -848,6 +988,7 @@ export default function App() {
           bombWindowSeconds={bombWindowSeconds}
           floatingReactions={floatingReactions}
           pokerFireBurst={pokerFireBurst}
+          warisanNotice={warisanNotice}
           soundboardClips={soundboardClips}
           clipVolumes={clipVolumes}
           mutedSoundboardIds={mutedSoundboardIds}
@@ -929,7 +1070,7 @@ export default function App() {
           }}
         />
       )}
-      {isInRound && turnSplash && (
+      {isInRound && turnSplash && !warisanNotice && (
         <div className="your-turn-screen-overlay" key={turnSplash.key} aria-hidden="true">
           <div className="your-turn-screen-card">
             <span className="your-turn-screen-kicker">{publicRoom.displayName}</span>
@@ -938,6 +1079,14 @@ export default function App() {
           </div>
         </div>
       )}
+      {isInRound && warisanNotice && !bombBlast && (
+        <WarisanResolvedOverlay
+          result={warisanNotice}
+          isSelfWinner={warisanNotice.winnerPlayerId === room.playerId}
+          key={warisanNotice.id}
+        />
+      )}
+      {bombBlast && <BombExplosionOverlay blast={bombBlast} key={bombBlast.key} />}
       {isInRound && currentPlayer?.afk && currentPlayer.roundStatus === 'active' && !isPaused && (
         <div className="afk-confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="afk-confirm-title">
           <div className="panel afk-confirm-card">
@@ -1059,6 +1208,7 @@ function BetweenRounds({
       <div className="panel">
         <h3>{text.room.leaderboardTitle}</h3>
         {leaderboard.length ? <Leaderboard rows={leaderboard} /> : <p className="muted">{text.room.leaderboardEmpty}</p>}
+        <RoundHandsReveal room={room} currentPlayerId={currentPlayerId} />
         <p className="eyebrow between-players-heading">{text.room.players}</p>
         <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
       </div>
@@ -1095,9 +1245,11 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStar
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="panel modal-card" role="dialog" aria-modal="true" aria-labelledby="round-loser-title" onClick={(event) => event.stopPropagation()}>
+      <div className="panel modal-card round-result-modal" role="dialog" aria-modal="true" aria-labelledby="round-loser-title" onClick={(event) => event.stopPropagation()}>
         <p className="eyebrow">{text.room.roundLoserModalEyebrow(round.roundNumber)}</p>
-        <div className="modal-loser-badge" aria-hidden="true">✕</div>
+        <div className={`modal-loser-badge ${round.winnerReason === 'bombed' ? 'is-bombed' : ''}`} aria-hidden="true">
+          {round.winnerReason === 'bombed' ? '💣' : '✕'}
+        </div>
         <h2 id="round-loser-title">{isSelfLoser ? text.room.youLostHeadline : text.room.playerLostHeadline(loserName)}</h2>
         <p className="modal-reason">{reasonText}</p>
         {winnerNames.length > 0 && (
@@ -1105,10 +1257,340 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStar
             <CrownIcon /> <span>{text.room.winnerRound(winnerNames.join(', '))}</span>
           </div>
         )}
+        <RoundHandsReveal room={room} currentPlayerId={currentPlayerId} compact />
         <div className="modal-actions">
           <button className="primary-button" onClick={onClose}>{text.room.toLeaderboardButton}</button>
           {canStartNext && <button className="ghost-button" onClick={onStartNext}>{text.room.nextRoundButton}</button>}
         </div>
+      </div>
+    </div>
+  )
+}
+
+function RoundHandsReveal({ room, currentPlayerId, compact = false }: { room: PublicRoomState; currentPlayerId: string; compact?: boolean }) {
+  const round = room.round
+  const dealtHands = round?.dealtHands
+  if (!round || !dealtHands || Object.keys(dealtHands).length === 0) return null
+
+  const remainingHands = round.remainingHands ?? {}
+  const winnerOrder = [...(round.autoWinnerIds ?? []), ...(round.finishedOrder ?? [])]
+  const orderedPlayers = [...room.players]
+    .filter((p) => (dealtHands[p.playerId]?.length ?? 0) > 0)
+    .sort((a, b) => {
+      const aWinIdx = winnerOrder.indexOf(a.playerId)
+      const bWinIdx = winnerOrder.indexOf(b.playerId)
+      if (aWinIdx >= 0 && bWinIdx >= 0) return aWinIdx - bWinIdx
+      if (aWinIdx >= 0) return -1
+      if (bWinIdx >= 0) return 1
+      if (a.playerId === round.loserPlayerId) return 1
+      if (b.playerId === round.loserPlayerId) return -1
+      return a.seatCode.localeCompare(b.seatCode)
+    })
+
+  if (orderedPlayers.length === 0) return null
+
+  return (
+    <section className={`round-hands-reveal ${compact ? 'compact' : ''}`}>
+      <div className="round-hands-header">
+        <span className="eyebrow">{text.room.dealtCardsTitle}</span>
+        <span className="round-hands-hint">{text.room.dealtCardsHint}</span>
+      </div>
+      <div className="round-hands-list">
+        {orderedPlayers.map((player) => {
+          const dealt = sortHand(dealtHands[player.playerId] ?? [])
+          const remainingPlayableIds = new Set(
+            (remainingHands[player.playerId] ?? [])
+              .filter((card) => card.playable !== false)
+              .map((card) => card.id)
+          )
+          const winRank = winnerOrder.indexOf(player.playerId) + 1
+          const isLoser = round.loserPlayerId === player.playerId
+          const isBombedLoser = isLoser && round.winnerReason === 'bombed'
+          const isSelf = player.playerId === currentPlayerId
+          return (
+            <article className={`round-hand-row ${isLoser ? 'is-loser' : winRank === 1 ? 'is-first' : ''}`} key={player.playerId}>
+              <div className="round-hand-meta">
+                <div className="round-hand-player">
+                  <span className="round-hand-seat">{player.seatCode}</span>
+                  <strong>{player.displayName}{isSelf ? ` (${text.room.youBadge})` : ''}</strong>
+                  {winRank > 0 && (
+                    <span className="seat-winner-badge">
+                      <CrownIcon /> #{winRank}
+                    </span>
+                  )}
+                  {isLoser && (
+                    <span className={`round-loser-pill ${isBombedLoser ? 'bombed' : ''}`}>
+                      {isBombedLoser ? `💣 ${text.room.bombedStatusBadge}` : `✕ ${text.room.loserStatusBadge}`}
+                    </span>
+                  )}
+                </div>
+                <div className="round-hand-counts">
+                  <span className="round-count-pill">{text.room.dealtCardsCountBadge(dealt.length)}</span>
+                  {remainingPlayableIds.size > 0 ? (
+                    <span className="round-count-pill remaining">{text.room.remainingCardsCountBadge(remainingPlayableIds.size)}</span>
+                  ) : (
+                    <span className="round-count-pill cleared">{text.room.cardsClearedBadge}</span>
+                  )}
+                </div>
+              </div>
+              <div className="round-dealt-cards">
+                {dealt.map((card) => {
+                  const isRemaining = remainingPlayableIds.has(card.id)
+                  return (
+                    <span className={`dealt-mini-card ${isRemaining ? 'is-remaining' : 'is-played'}`} key={card.id}>
+                      <CardView card={card} small />
+                    </span>
+                  )
+                })}
+              </div>
+            </article>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function BombExplosionOverlay({ blast }: { blast: BombBlastState }) {
+  const shrapnelAngles = [0, 28, 58, 88, 118, 148, 180, 210, 240, 272, 304, 334]
+  return (
+    <div className={`bomb-explosion-overlay ${blast.isVictim ? 'is-victim' : ''}`} role="status" aria-live="assertive">
+      <div className="bomb-explosion-flash" aria-hidden="true" />
+      {blast.isVictim && (
+        <svg className="bomb-screen-cracks" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+          <g stroke="rgba(255, 224, 204, 0.55)" strokeWidth="2.2" fill="none" strokeLinecap="round">
+            <path d="M0 0 L190 165 L310 150 L430 275 M190 165 L155 310 L240 420" />
+            <path d="M1000 0 L815 180 L690 165 L595 270 M815 180 L860 340 L780 445" />
+            <path d="M0 1000 L215 810 L355 835 L445 730 M215 810 L170 660" />
+            <path d="M1000 1000 L790 815 L655 840 L570 725 M790 815 L845 660" />
+          </g>
+        </svg>
+      )}
+      <div className="bomb-explosion-stage" aria-hidden="true">
+        <svg className="bomb-explosion-svg" viewBox="0 0 640 520">
+          <defs>
+            <radialGradient id="bombIronGrad" cx="36%" cy="32%" r="68%">
+              <stop offset="0%" stopColor="#63707a" />
+              <stop offset="38%" stopColor="#2b333a" />
+              <stop offset="82%" stopColor="#12171b" />
+              <stop offset="100%" stopColor="#090c0f" />
+            </radialGradient>
+            <radialGradient id="bombFireCore" cx="50%" cy="50%" r="55%">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="28%" stopColor="#fff0a6" />
+              <stop offset="62%" stopColor="#ff9429" />
+              <stop offset="100%" stopColor="#e02f19" stopOpacity="0" />
+            </radialGradient>
+            <linearGradient id="bombBlastOuter" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#ff6b2b" />
+              <stop offset="55%" stopColor="#e62e1b" />
+              <stop offset="100%" stopColor="#99140e" />
+            </linearGradient>
+            <linearGradient id="bombBlastInner" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#fff8cf" />
+              <stop offset="50%" stopColor="#ffc83d" />
+              <stop offset="100%" stopColor="#ff6a1a" />
+            </linearGradient>
+          </defs>
+
+          {/* Phase 1: Falling Tactical/Arcade Cast-Iron Bomb with Sputtering Fuse */}
+          <g className="bomb-svg-drop">
+            <ellipse cx="320" cy="340" rx="54" ry="13" fill="rgba(0,0,0,0.38)" className="bomb-drop-shadow" />
+            <g className="bomb-body-group">
+              <path d="M336 178 C354 142, 394 146, 408 112" fill="none" stroke="#c89d66" strokeWidth="7" strokeLinecap="round" />
+              <path d="M336 178 C354 142, 394 146, 408 112" fill="none" stroke="#7a5730" strokeWidth="7" strokeDasharray="5 6" strokeLinecap="round" />
+              <rect x="301" y="172" width="38" height="20" rx="5" fill="#3a444c" stroke="#7f8e99" strokeWidth="2" />
+              <circle cx="310" cy="182" r="2.5" fill="#b7c6d1" />
+              <circle cx="330" cy="182" r="2.5" fill="#b7c6d1" />
+              <circle cx="320" cy="252" r="72" fill="url(#bombIronGrad)" stroke="#495661" strokeWidth="2.5" />
+              <path d="M274 222 A52 52 0 0 1 312 195" fill="none" stroke="rgba(255,255,255,0.42)" strokeWidth="8" strokeLinecap="round" />
+              <circle cx="268" cy="236" r="4" fill="rgba(255,255,255,0.35)" />
+              <text x="320" y="264" textAnchor="middle" fill="#ff7b54" fontFamily="'Cinzel', Georgia, serif" fontWeight="800" fontSize="28" letterSpacing="2">BOM</text>
+              <g className="bomb-fuse-spark" transform="translate(408 112)">
+                <polygon points="0,-22 5,-6 22,0 5,6 0,22 -5,6 -22,0 -5,-6" fill="#ffe27a" />
+                <polygon points="-14,-14 0,-5 14,-14 5,0 14,14 0,5 -14,14 -5,0" fill="#ff6a1a" />
+                <circle cx="0" cy="0" r="6" fill="#ffffff" />
+              </g>
+            </g>
+          </g>
+
+          {/* Phase 2: Full Detonation Shockwaves, Smoke, Starburst & Shrapnel */}
+          <g className="bomb-svg-detonation" transform="translate(320 252)">
+            <circle className="bomb-shockwave-outer" cx="0" cy="0" r="220" fill="none" stroke="#ffb36b" strokeWidth="7" />
+            <circle className="bomb-shockwave-inner" cx="0" cy="0" r="165" fill="none" stroke="#fff1b8" strokeWidth="4" strokeDasharray="18 10" />
+
+            <g className="bomb-smoke-puffs">
+              <circle cx="-118" cy="-58" r="62" fill="#231c1c" opacity="0.82" />
+              <circle cx="122" cy="-52" r="66" fill="#271e1d" opacity="0.82" />
+              <circle cx="-132" cy="56" r="58" fill="#1e1818" opacity="0.84" />
+              <circle cx="128" cy="60" r="60" fill="#241c1b" opacity="0.84" />
+              <circle cx="0" cy="-116" r="68" fill="#2c201f" opacity="0.8" />
+              <circle cx="4" cy="108" r="64" fill="#1d1616" opacity="0.85" />
+            </g>
+
+            <polygon
+              className="bomb-starburst-outer"
+              fill="url(#bombBlastOuter)"
+              points="0,-215 44,-118 136,-168 96,-72 208,-68 122,-4 214,68 102,76 142,174 46,118 0,212 -48,116 -144,170 -100,74 -212,64 -120,-6 -206,-74 -96,-74 -134,-170 -42,-118"
+            />
+            <polygon
+              className="bomb-starburst-inner"
+              fill="url(#bombBlastInner)"
+              points="0,-148 34,-82 106,-112 72,-42 148,-24 82,18 134,82 58,68 62,142 8,92 -48,144 -52,70 -132,84 -80,20 -146,-26 -72,-44 -104,-114 -34,-82"
+            />
+            <circle className="bomb-fireball-core" cx="0" cy="0" r="115" fill="url(#bombFireCore)" />
+
+            <g className="bomb-shrapnel-group">
+              {shrapnelAngles.map((deg, idx) => (
+                <g key={deg} transform={`rotate(${deg})`}>
+                  <line
+                    className="bomb-shrapnel-streak"
+                    x1="64"
+                    y1="0"
+                    x2={idx % 2 === 0 ? '248' : '206'}
+                    y2="0"
+                    stroke={idx % 2 === 0 ? '#ffe48f' : '#ff7733'}
+                    strokeWidth={idx % 2 === 0 ? '4.5' : '3'}
+                    strokeLinecap="round"
+                  />
+                  <polygon
+                    className="bomb-shrapnel-ember"
+                    points={idx % 2 === 0 ? '230,-6 254,0 230,6' : '192,-5 212,0 192,5'}
+                    fill="#fff5c0"
+                  />
+                </g>
+              ))}
+            </g>
+          </g>
+        </svg>
+      </div>
+
+      <div className="bomb-blast-callout">
+        <span className="bomb-blast-kicker">💣 {text.room.bombBadge}</span>
+        <strong>{blast.isVictim ? text.room.bombBlastYouTitle : text.room.bombBlastOtherTitle(blast.victimName)}</strong>
+        <span className="bomb-blast-sub">{text.room.bombBlastSub(blast.bomberName)}</span>
+        {blast.cards.length > 0 && (
+          <div className="bomb-blast-cards">
+            {blast.cards.map((card) => (
+              <span className="bomb-blast-card" key={card.id}>
+                <CardView card={card} small />
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function WarisanResolvedOverlay({ result, isSelfWinner }: { result: InheritanceResult; isSelfWinner: boolean }) {
+  const losingContenders = result.contenders.filter((c) => !c.isWinner)
+  const headline = result.wonBySubmission
+    ? (isSelfWinner ? text.room.warisanYouWonTitle : text.room.warisanPlayerWonTitle(result.winnerDisplayName))
+    : (isSelfWinner ? text.room.warisanYouFallbackTitle : text.room.warisanPlayerFallbackTitle(result.winnerDisplayName))
+  const subtitle = result.wonBySubmission
+    ? (losingContenders.length > 0
+        ? text.room.warisanBeatOthersSub(result.fromDisplayName, losingContenders.map((c) => c.displayName).join(', '))
+        : text.room.warisanSingleWinSub(result.fromDisplayName))
+    : text.room.warisanNoBidSub(result.fromDisplayName)
+
+  return (
+    <div className={`warisan-resolved-overlay ${result.wonBySubmission ? 'is-clash-win' : 'is-fallback'}`} role="status" aria-live="polite">
+      <svg className="warisan-sunburst-svg" viewBox="0 0 600 600" aria-hidden="true">
+        <defs>
+          <radialGradient id="warisanHaloGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#ffe79e" stopOpacity="0.48" />
+            <stop offset="52%" stopColor="#dfb66e" stopOpacity="0.16" />
+            <stop offset="100%" stopColor="#dfb66e" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <circle cx="300" cy="300" r="250" fill="url(#warisanHaloGrad)" />
+        <g className="warisan-rays-spin" transform="translate(300 300)">
+          {[0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330].map((deg) => (
+            <polygon
+              key={deg}
+              points="-16,-20 16,-20 34,-265 -34,-265"
+              fill="rgba(246, 213, 143, 0.12)"
+              transform={`rotate(${deg})`}
+            />
+          ))}
+        </g>
+      </svg>
+
+      <div className="warisan-resolved-card">
+        <div className="warisan-crest-badge" aria-hidden="true">
+          <svg viewBox="0 0 64 48" className="warisan-crown-svg">
+            <path
+              d="M8 38 L4 14 L20 24 L32 7 L44 24 L60 14 L56 38 Z"
+              fill="#f6d58f"
+              stroke="#fff3cf"
+              strokeWidth="2"
+              strokeLinejoin="round"
+            />
+            <rect x="8" y="40" width="48" height="5" rx="2.5" fill="#dfb66e" />
+            <circle cx="32" cy="7" r="3.5" fill="#ffffff" />
+            <circle cx="4" cy="14" r="2.8" fill="#ffe29e" />
+            <circle cx="60" cy="14" r="2.8" fill="#ffe29e" />
+          </svg>
+          <span>{result.wonBySubmission ? text.room.warisanWonKicker : text.room.warisanPassedKicker}</span>
+        </div>
+
+        <strong>{headline}</strong>
+        <span className="warisan-resolved-sub">{subtitle}</span>
+
+        {(result.inheritedCards.length > 0 || result.winningCards.length > 0) && (
+          <div className="warisan-duel-stage" aria-hidden="true">
+            {result.inheritedCards.length > 0 && (
+              <div className="warisan-duel-side origin">
+                <span className="warisan-duel-caption">{text.room.warisanOriginLabel(result.fromDisplayName)}</span>
+                <div className="warisan-duel-cards">
+                  {result.inheritedCards.map((card) => (
+                    <span className="warisan-mini-card faded" key={card.id}>
+                      <CardView card={card} small />
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {result.wonBySubmission && result.winningCards.length > 0 && (
+              <>
+                <div className="warisan-duel-arrow">
+                  <span>⚔</span>
+                </div>
+                <div className="warisan-duel-side winner">
+                  <span className="warisan-duel-caption winner">
+                    <CrownIcon /> {text.room.warisanHighestLabel(result.winnerDisplayName)}
+                  </span>
+                  <div className="warisan-duel-cards">
+                    {result.winningCards.map((card) => (
+                      <span className="warisan-mini-card winning" key={card.id}>
+                        <CardView card={card} small />
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {losingContenders.length > 0 && (
+          <div className="warisan-outbid-list">
+            {losingContenders.map((loser) => (
+              <span className="warisan-outbid-chip" key={loser.playerId}>
+                <span className="warisan-back-icon" aria-hidden="true" />
+                {text.room.warisanOutbidChip(loser.displayName)}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {isSelfWinner && (
+          <span className="your-turn-screen-mode warisan-self-turn">
+            {text.room.turnYou} · {text.room.leadMode}
+          </span>
+        )}
       </div>
     </div>
   )
@@ -1283,7 +1765,7 @@ function SeatGrid({
   )
 }
 
-function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, soundboardClips, clipVolumes, mutedSoundboardIds, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
+function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
   const play = room.round?.lastPlay
   const history = room.round?.playHistory ?? []
   const playerNames = useMemo(
@@ -1295,6 +1777,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
   const selected = useMemo(() => new Set(selectedCards), [selectedCards])
   const [customOrder, setCustomOrder] = useState<string[]>([])
   const [handMode, setHandMode] = useState<'auto' | 'pinned' | 'hidden'>('auto')
+  const [spectatorFocusId, setSpectatorFocusId] = useState<string>('all')
   const [showPlayersPanel, setShowPlayersPanel] = useState(true)
   const [showHistoryPanel, setShowHistoryPanel] = useState(true)
   const [showReactionsPanel, setShowReactionsPanel] = useState(true)
@@ -1319,6 +1802,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
     setCustomOrder([])
     setDraggedCardId(null)
     setDragOverCardId(null)
+    setSpectatorFocusId('all')
   }, [room.roomId, room.round?.roundNumber])
 
   const hand = useMemo(() => {
@@ -1372,6 +1856,35 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
   const isBombRespond = Boolean(play?.combination.highRank === '2' && (inBombWindow || (isTurn && room.round?.turnMode === 'respond')))
   const selfPlayer = room.players.find((p) => p.playerId === privateState.playerId)
   const isPlayerTurn = Boolean(isTurn && selfPlayer?.roundStatus === 'active' && !inBombWindow && !inInheritance)
+  const isSpectatingWinner = Boolean(
+    (selfPlayer?.roundStatus === 'finished' || selfPlayer?.roundStatus === 'autoWinner')
+    && privateState.spectatorHands
+  )
+  const spectatorTargets = useMemo(() => {
+    if (!isSpectatingWinner || !privateState.spectatorHands) return []
+    return room.players
+      .filter((p) => p.playerId !== privateState.playerId && p.roundStatus === 'active' && privateState.spectatorHands?.[p.playerId])
+      .map((p) => {
+        const cards = sortHand(privateState.spectatorHands?.[p.playerId] ?? [])
+        const isOpponentTurn = room.round?.activePlayerId === p.playerId && !inBombWindow && !inInheritance
+        const opponentBeatable = isOpponentTurn && room.round?.turnMode === 'respond' && play && play.playerId !== p.playerId
+          ? getBeatingCardIds(cards, play.combination)
+          : null
+        return {
+          player: p,
+          cards,
+          isOpponentTurn,
+          beatableIds: opponentBeatable
+        }
+      })
+  }, [isSpectatingWinner, privateState.spectatorHands, privateState.playerId, room.players, room.round?.activePlayerId, room.round?.turnMode, inBombWindow, inInheritance, play])
+  const activeSpectatorFocus = spectatorFocusId !== 'all' && spectatorTargets.some((item) => item.player.playerId === spectatorFocusId)
+    ? spectatorFocusId
+    : 'all'
+  const visibleSpectatorTargets = activeSpectatorFocus === 'all'
+    ? spectatorTargets
+    : spectatorTargets.filter((item) => item.player.playerId === activeSpectatorFocus)
+  const effectiveHandMode = isSpectatingWinner && handMode === 'auto' ? 'pinned' : handMode
   const hasRightColumn = showHistoryPanel || showReactionsPanel
   const layoutClass = `game-layout ${!showPlayersPanel ? 'no-left' : ''} ${!hasRightColumn ? 'no-right' : ''}`
   const cardWidth = 78
@@ -1402,7 +1915,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
           <div className="rule-note">{text.room.ruleNote}</div>
         </aside>
       )}
-      <section className={`table-area hand-mode-${handMode}`} ref={tableAreaRef}>
+      <section className={`table-area hand-mode-${effectiveHandMode}`} ref={tableAreaRef}>
         <div className={`felt ${isDealing ? 'is-dealing' : ''} ${!showPlayersPanel && !hasRightColumn ? 'expanded' : ''} ${isPlayerTurn ? 'your-turn' : ''} ${isPaused ? 'is-paused' : ''} ${(play?.combination.highRank === '2' || Boolean(pokerFireBurst)) ? 'poker-active' : ''}`}>
           <div className="table-status">
             <span className={isPaused ? 'turn-badge paused' : inBombWindow ? 'turn-badge bomb-window' : inInheritance ? 'turn-badge inheritance' : isTurn ? 'turn-badge active' : 'turn-badge'}>
@@ -1474,23 +1987,51 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               </div>
             )}
             {isDealing && !play ? (
-              <div className="dealing-deck" aria-live="polite">
-                <div className="deck-stack shuffling" aria-hidden="true">
-                  <span className="card-back" />
-                  <span className="card-back" />
-                  <span className="card-back" />
-                  <span className="card-back" />
-                  <span className="card-back" />
-                  <span className="card-back" />
+              <div className={`dealing-deck ${dealStage === 'dealing' ? 'is-dispensing' : 'is-shuffling'}`} aria-live="polite">
+                <div className="deck-stage-3d" aria-hidden="true">
+                  <span className="deck-felt-shadow" />
+                  <div className={`deck-stack ${dealStage === 'dealing' ? 'dispensing' : 'shuffling'}`}>
+                    {Array.from({ length: 12 }).map((_, idx) => {
+                      const isRight = idx % 2 === 1
+                      const pairIdx = Math.floor(idx / 2)
+                      const cardStyle = {
+                        '--layer': idx,
+                        '--pair-idx': pairIdx,
+                        '--riffle-shift': `${(5 - pairIdx) * 2.5}px`,
+                        zIndex: idx + 1
+                      } as CSSProperties
+                      return (
+                        <span
+                          key={idx}
+                          className={`card-back ${isRight ? 'packet-right' : 'packet-left'}`}
+                          style={cardStyle}
+                        />
+                      )
+                    })}
+                    {dealStage === 'dealing' && (
+                      <>
+                        <span className="card-back deck-flyer flyer-self" />
+                        <span className="card-back deck-flyer flyer-left" />
+                        <span className="card-back deck-flyer flyer-right" />
+                        <span className="card-back deck-flyer flyer-top" />
+                      </>
+                    )}
+                  </div>
                 </div>
-                <span className="shuffle-badge">{text.room.shufflingCards}</span>
+                <span className="shuffle-badge">
+                  {dealStage === 'dealing' ? text.room.dealingCards : text.room.shufflingCards}
+                </span>
               </div>
             ) : (() => {
-              const boardCards = play?.cards ?? pokerFireBurst?.cards ?? null
+              const warisanBoardCards = !play && !pokerFireBurst && warisanNotice?.wonBySubmission && warisanNotice.winningCards.length > 0
+                ? warisanNotice.winningCards
+                : null
+              const boardCards = play?.cards ?? pokerFireBurst?.cards ?? warisanBoardCards ?? null
               if (!boardCards) return null
               const isBurstOnly = !play && Boolean(pokerFireBurst)
-              const boardPlayerId = play?.playerId ?? pokerFireBurst?.playerId ?? ''
-              const boardPlayedAt = play?.playedAt ?? pokerFireBurst?.playedAt ?? 0
+              const isWarisanBurst = !play && !pokerFireBurst && Boolean(warisanBoardCards)
+              const boardPlayerId = play?.playerId ?? pokerFireBurst?.playerId ?? warisanNotice?.winnerPlayerId ?? ''
+              const boardPlayedAt = play?.playedAt ?? pokerFireBurst?.playedAt ?? warisanNotice?.resolvedAt ?? 0
               const isPokerPlay = Boolean((play && !play.combination.isBomb && play.combination.highRank === '2') || isBurstOnly)
               const isBombPlay = Boolean(play?.combination.isBomb)
               const isSelfPlay = boardPlayerId === privateState.playerId
@@ -1502,28 +2043,35 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               const fromY = isSelfPlay ? 140 : -92
               const fromScale = isSelfPlay ? 1.24 : 0.8
               return (
-                <div
-                  className={`played-cards ${isBombPlay ? 'bomb' : ''} ${isPokerPlay ? 'is-poker' : ''} ${isBurstOnly ? 'poker-burst' : ''}`}
-                  key={`${boardPlayerId}-${boardPlayedAt}-${boardCards.map((c) => c.id).join(',')}`}
-                >
-                  {boardCards.map((card, index) => {
-                    const spread = boardCards.length > 1 ? index - (boardCards.length - 1) / 2 : 0
-                    const restRot = spread * 2.2
-                    const startRot = restRot + (isSelfPlay ? spread * 7 - 8 : spread * 6 + 9)
-                    const style = {
-                      '--throw-delay': `${index * 36}ms`,
-                      '--throw-from-x': `${fromX + Math.round(spread * 18)}px`,
-                      '--throw-from-y': `${fromY}px`,
-                      '--throw-from-scale': String(fromScale),
-                      '--throw-from-rot': `${startRot.toFixed(1)}deg`,
-                      '--throw-rest-rot': `${restRot.toFixed(1)}deg`
-                    } as CSSProperties
-                    return (
-                      <span className="thrown-card" style={style} key={card.id}>
-                        <CardView card={card} small />
-                      </span>
-                    )
-                  })}
+                <div className="board-cards-stack">
+                  <div
+                    className={`played-cards ${isBombPlay ? 'bomb' : ''} ${isPokerPlay ? 'is-poker' : ''} ${isBurstOnly ? 'poker-burst' : ''} ${isWarisanBurst ? 'is-warisan-win' : ''}`}
+                    key={`${boardPlayerId}-${boardPlayedAt}-${boardCards.map((c) => c.id).join(',')}`}
+                  >
+                    {boardCards.map((card, index) => {
+                      const spread = boardCards.length > 1 ? index - (boardCards.length - 1) / 2 : 0
+                      const restRot = spread * 2.2
+                      const startRot = restRot + (isSelfPlay ? spread * 7 - 8 : spread * 6 + 9)
+                      const style = {
+                        '--throw-delay': `${index * 36}ms`,
+                        '--throw-from-x': `${fromX + Math.round(spread * 18)}px`,
+                        '--throw-from-y': `${fromY}px`,
+                        '--throw-from-scale': String(fromScale),
+                        '--throw-from-rot': `${startRot.toFixed(1)}deg`,
+                        '--throw-rest-rot': `${restRot.toFixed(1)}deg`
+                      } as CSSProperties
+                      return (
+                        <span className="thrown-card" style={style} key={card.id}>
+                          <CardView card={card} small />
+                        </span>
+                      )
+                    })}
+                  </div>
+                  {isWarisanBurst && warisanNotice && (
+                    <span className="warisan-table-pill">
+                      <CrownIcon /> {text.room.warisanTableNote(warisanNotice.winnerDisplayName)}
+                    </span>
+                  )}
                 </div>
               )
             })()}
@@ -1575,19 +2123,19 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
             </div>
           </div>
         </div>
-        <div className={`hand-dock hand-panel mode-${handMode} ${isPlayerTurn ? 'your-turn' : ''} ${draggedCardId ? 'is-dragging' : ''}`}>
+        <div className={`hand-dock hand-panel mode-${effectiveHandMode} ${isSpectatingWinner ? 'is-spectator' : ''} ${isPlayerTurn ? 'your-turn' : ''} ${draggedCardId ? 'is-dragging' : ''}`}>
           <div className="hand-heading">
             <div>
-              <p className="eyebrow">{text.room.handEyebrow}</p>
+              <p className="eyebrow">{isSpectatingWinner ? text.room.spectatorEyebrow : text.room.handEyebrow}</p>
               <div className="hand-title-row">
-                <h3>{text.room.cardCount(privateState.hand.length)}</h3>
+                {!isSpectatingWinner && <h3>{text.room.cardCount(privateState.hand.length)}</h3>}
                 {isPlayerTurn && (
                   <span className="hand-turn-pill">
                     <span className="your-turn-dot" aria-hidden="true" />
                     {text.room.yourTurnCallout}
                   </span>
                 )}
-                {handMode !== 'hidden' && <span className="hand-hint">{text.room.dragReorderHint}</span>}
+                {!isSpectatingWinner && effectiveHandMode !== 'hidden' && <span className="hand-hint">{text.room.dragReorderHint}</span>}
                 {(() => {
                   const me = selfPlayer
                   if (me?.roundStatus !== 'finished' && me?.roundStatus !== 'autoWinner') return null
@@ -1595,10 +2143,39 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                   const place = winners.indexOf(privateState.playerId) + 1
                   return <span className="seat-winner-badge"><CrownIcon /> {text.room.youWonRound(place)}</span>
                 })()}
+                {isSpectatingWinner && effectiveHandMode !== 'hidden' && (
+                  <span className="hand-hint">{text.room.spectatorHint}</span>
+                )}
               </div>
             </div>
             <div className="action-buttons">
-              {handMode !== 'hidden' && (
+              {isSpectatingWinner && effectiveHandMode !== 'hidden' && spectatorTargets.length > 1 && (
+                <div className="spectator-filter-tabs" role="tablist" aria-label={text.room.spectatorEyebrow}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSpectatorFocus === 'all'}
+                    className={`spectator-tab-btn ${activeSpectatorFocus === 'all' ? 'active' : ''}`}
+                    onClick={() => setSpectatorFocusId('all')}
+                  >
+                    {text.room.spectatorAllTab(spectatorTargets.length)}
+                  </button>
+                  {spectatorTargets.map((item) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeSpectatorFocus === item.player.playerId}
+                      className={`spectator-tab-btn ${activeSpectatorFocus === item.player.playerId ? 'active' : ''} ${item.isOpponentTurn ? 'is-turn' : ''}`}
+                      key={item.player.playerId}
+                      onClick={() => setSpectatorFocusId(item.player.playerId)}
+                    >
+                      {item.isOpponentTurn && <span className="your-turn-dot" aria-hidden="true" />}
+                      <span>{item.player.displayName} ({item.cards.length})</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!isSpectatingWinner && effectiveHandMode !== 'hidden' && (
                 <button
                   type="button"
                   className="ghost-button"
@@ -1610,20 +2187,61 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               <button
                 type="button"
                 className="ghost-button"
-                aria-expanded={handMode !== 'hidden'}
+                aria-expanded={effectiveHandMode !== 'hidden'}
                 onClick={() => setHandMode((prev) => (prev === 'hidden' ? 'auto' : 'hidden'))}
               >
-                {handMode === 'hidden' ? text.room.showDeckButton : text.room.hideDeckButton}
+                {effectiveHandMode === 'hidden' ? text.room.showDeckButton : text.room.hideDeckButton}
               </button>
-              {handMode !== 'hidden' && customOrder.length > 0 && (
+              {!isSpectatingWinner && effectiveHandMode !== 'hidden' && customOrder.length > 0 && (
                 <button type="button" className="ghost-button" onClick={() => setCustomOrder([])}>{text.room.resetOrderButton}</button>
               )}
-              {handMode !== 'hidden' && selectedCards.length > 0 && (
+              {!isSpectatingWinner && effectiveHandMode !== 'hidden' && selectedCards.length > 0 && (
                 <button type="button" className="ghost-button" onClick={() => setSelectedCards([])}>{text.room.clearSelectionButton}</button>
               )}
             </div>
           </div>
-          {handMode !== 'hidden' && (
+          {effectiveHandMode !== 'hidden' && isSpectatingWinner && (
+            visibleSpectatorTargets.length === 0 ? (
+              <p className="muted spectator-empty-note">{text.room.spectatorEmpty}</p>
+            ) : (
+              <div className={`spectator-hands-grid ${visibleSpectatorTargets.length === 1 ? 'single-target' : ''}`}>
+                {visibleSpectatorTargets.map((target) => (
+                  <article
+                    className={`spectator-player-card ${target.isOpponentTurn ? 'active-turn' : ''}`}
+                    key={target.player.playerId}
+                  >
+                    <div className="spectator-player-head">
+                      <div className="spectator-player-id">
+                        <span className="round-hand-seat">{target.player.seatCode}</span>
+                        <strong>{target.player.displayName}</strong>
+                        {target.isOpponentTurn && (
+                          <span className="spectator-turn-pill">
+                            <span className="your-turn-dot" aria-hidden="true" />
+                            {text.room.turnPlayer(target.player.displayName)}
+                          </span>
+                        )}
+                        {target.player.afk && <span className="seat-afk-badge">{text.room.afkBadge}</span>}
+                      </div>
+                      <span className="round-count-pill">{text.room.cardCount(target.cards.length)}</span>
+                    </div>
+                    <div className="spectator-card-strip">
+                      {target.cards.map((card) => {
+                        const isLocked = card.playable === false
+                        const isWeaker = !isLocked && target.beatableIds !== null && !target.beatableIds.has(card.id)
+                        const isBeatable = !isLocked && target.beatableIds !== null && target.beatableIds.has(card.id)
+                        return (
+                          <span className="spectator-mini-card" key={card.id}>
+                            <CardView card={card} small weaker={isWeaker} beatable={isBeatable} />
+                          </span>
+                        )
+                      })}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )
+          )}
+          {effectiveHandMode !== 'hidden' && !isSpectatingWinner && (
             <div
               className={`hand-cards ${isWrappedMultiDeck ? 'wrapped' : 'fanned'}`}
               style={{ '--fan-overlap': fanOverlap } as CSSProperties}
@@ -1642,7 +2260,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                 const slotStyle = {
                   '--fan-rotate': fanRotate,
                   '--fan-y': fanY,
-                  ...(isDealing ? { '--deal-delay': `${650 + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
+                  ...(isDealing ? { '--deal-delay': `${SHUFFLE_LEAD_MS + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
                 } as CSSProperties
                 return (
                   <div
@@ -1692,6 +2310,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                         toggleCard(card.id)
                       }}
                     >
+                      {isDealing && <span className="deal-card-back-face" aria-hidden="true" />}
                       <CardView card={card} weaker={isWeaker} beatable={isBeatable} />
                     </button>
                   </div>
@@ -1727,6 +2346,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                           <span className="history-step">#{stepNumber}</span>
                           <strong>{name}{isSelf ? ` (${text.room.youBadge})` : ''}</strong>
                           {entry.combination.isBomb && <span className="history-badge bomb">{text.room.bombBadge}</span>}
+                          {entry.inheritanceWin && <span className="history-badge warisan">👑 {text.room.warisanBadge}</span>}
                           {entry.autoContinue && <span className="history-badge">{text.room.autoContinueBadge}</span>}
                           {entry.autoPlayed && <span className="history-badge auto">{text.room.autoPlayedBadge}</span>}
                         </div>

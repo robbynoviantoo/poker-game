@@ -15,7 +15,7 @@ test('creates a configured room with seat and deck limits', () => {
   expect(player.seatCode).toBe('01')
 })
 
-test('holds single 2 in 5s bombWindow identically with or without bombs, auto-continues double 2, and ends round on bomb', () => {
+test('holds single 2 in 10s bombWindow identically with or without bombs, auto-continues double 2, and ends round on bomb', () => {
   const manager = new RoomManager()
   const { room, player: host } = manager.createRoom('Host', {
     deckCount: 1,
@@ -54,15 +54,17 @@ test('holds single 2 in 5s bombWindow identically with or without bombs, auto-co
   expect(afterDoubleTwo.turnMode).toBe('lead')
   expect(afterDoubleTwo.activePlayerId).toBe(firstId)
 
-  // 2. Playing single 2 when opponent has NO bomb -> enters 5s bombWindow (no leak!)
+  // 2. Playing single 2 when opponent has NO bomb -> enters 10s bombWindow (no leak!)
   room.play(firstId, ['f-2s'])
   const afterSingleTwo = (room as any).toPrivate(firstId).public.round
   expect(afterSingleTwo.phase).toBe('bombWindow')
   expect(afterSingleTwo.bombWindowDeadline).not.toBeNull()
+  expect(afterSingleTwo.bombWindowDeadline - Date.now()).toBeGreaterThan(8500)
+  expect(afterSingleTwo.bombWindowDeadline - Date.now()).toBeLessThanOrEqual(10500)
   expect(afterSingleTwo.activePlayerId).toBeNull()
   expect(afterSingleTwo.lastPlay.cards[0].id).toBe('f-2s')
 
-  // Simulate 5s bombWindow expiration -> returns lead cleanly to firstId
+  // Simulate 10s bombWindow expiration -> returns lead cleanly to firstId
   clearTimeout((room as any).bombWindowTimer)
   ;(room as any).bombWindowTimer = null
   ;(room as any).round.phase = 'playing'
@@ -356,6 +358,16 @@ test('10s inheritance lets remaining players submit higher cards, highest wins l
   expect(afterAllResolved.activePlayerId).toBe(playerB.playerId)
   expect(afterAllResolved.turnMode).toBe('lead')
   expect(afterAllResolved.lastPlay).toBeNull()
+  expect(afterAllResolved.playHistory[afterAllResolved.playHistory.length - 1].inheritanceWin).toBe(true)
+  expect(afterAllResolved.lastInheritanceResult).toMatchObject({
+    fromPlayerId: host.playerId,
+    fromDisplayName: 'Player A',
+    winnerPlayerId: playerB.playerId,
+    winnerDisplayName: 'Player B',
+    wonBySubmission: true
+  })
+  expect(afterAllResolved.lastInheritanceResult.winningCards[0].id).toBe('b-Kd')
+  expect(afterAllResolved.lastInheritanceResult.contenders).toHaveLength(2)
 
   // Winner B's submitted K♦ is consumed; loser C's submitted J♠ returns to C's hand
   const bHandIds = (room as any).toPrivate(playerB.playerId).hand.map((c: { id: string }) => c.id)
@@ -602,5 +614,103 @@ test('AFK timeout automatically plays smallest valid card(s) and passes if none 
   expect((room as any).toPrivate(host.playerId).public.players.find((p: { playerId: string }) => p.playerId === host.playerId).afk).toBe(false)
 
   // Clear timer so test exits cleanly
+  ;(room as any).clearTimers()
+})
+
+test('leaveRoom removes player, transfers host when others remain, and closes room when last player leaves', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('guest-1', 'Guest 1')
+  const guest2 = room.addPlayer('guest-2', 'Guest 2')
+  room.startRound(host.playerId)
+
+  const initialRound = (room as any).toPrivate(host.playerId).public.round
+  const firstActiveId = initialRound.activePlayerId as string
+
+  // If the active non-host leaves mid-round, turn advances and 2 players continue playing
+  const nonHostActive = firstActiveId !== host.playerId ? firstActiveId : guest1.playerId
+  ;(room as any).round.activePlayerId = nonHostActive
+  room.handle(nonHostActive, { type: 'leaveRoom' })
+
+  const remainingGuestId = nonHostActive === guest1.playerId ? guest2.playerId : guest1.playerId
+  const afterGuestLeave = (room as any).toPrivate(host.playerId).public
+  expect(afterGuestLeave.status).toBe('inRound')
+  expect(afterGuestLeave.players).toHaveLength(2)
+  expect(afterGuestLeave.players.some((p: { playerId: string }) => p.playerId === nonHostActive)).toBe(false)
+
+  // Host leaves while 1 guest remains -> host transfers to remainingGuestId, round drops back to lobby (< 2 players)
+  room.handle(host.playerId, { type: 'leaveRoom' })
+  const afterHostLeave = (room as any).toPrivate(remainingGuestId).public
+  expect(room.isClosed()).toBe(false)
+  expect(afterHostLeave.hostPlayerId).toBe(remainingGuestId)
+  expect(afterHostLeave.status).toBe('lobby')
+  expect(afterHostLeave.players).toHaveLength(1)
+
+  // Last remaining player leaves -> room automatically closes and vanishes from room list
+  room.handle(remainingGuestId, { type: 'leaveRoom' })
+  expect(room.isClosed()).toBe(true)
+  expect(manager.listRooms().some((item) => item.joinCode === room.joinCode)).toBe(false)
+})
+
+test('exposes spectatorHands only to early winners mid-round and exposes all dealtHands & remainingHands on round complete', () => {
+  const manager = new RoomManager()
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 3,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('guest-1', 'Guest 1')
+  const guest2 = room.addPlayer('guest-2', 'Guest 2')
+  room.startRound(host.playerId)
+
+  // Active players mid-round must NOT see spectatorHands or dealtHands
+  const initialHostPrivate = (room as any).toPrivate(host.playerId)
+  expect(initialHostPrivate.spectatorHands).toBeUndefined()
+  expect(initialHostPrivate.public.round.dealtHands).toBeUndefined()
+  expect(initialHostPrivate.public.round.remainingHands).toBeUndefined()
+
+  const initialHostDealtCount = (room as any).round.initialHands.get(host.playerId).length
+  expect(initialHostDealtCount).toBeGreaterThan(0)
+
+  // Give host 1 last card so host finishes first while guest1 & guest2 remain active
+  ;(room as any).players.get(host.playerId).hand = [
+    { id: 'h-4c', deckIndex: 0, rank: '4', suit: 'clubs', playable: true }
+  ]
+  ;(room as any).players.get(guest1.playerId).hand = [
+    { id: 'g1-7d', deckIndex: 0, rank: '7', suit: 'diamonds', playable: true }
+  ]
+  ;(room as any).players.get(guest2.playerId).hand = [
+    { id: 'g2-9s', deckIndex: 0, rank: '9', suit: 'spades', playable: true },
+    { id: 'g2-Kh', deckIndex: 0, rank: 'K', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  room.play(host.playerId, ['h-4c'])
+
+  // Host finished (#1) -> enters warisan/playing while guest1 & guest2 are still active
+  const finishedHostPrivate = (room as any).toPrivate(host.playerId)
+  const activeGuest1Private = (room as any).toPrivate(guest1.playerId)
+  expect(finishedHostPrivate.spectatorHands).toBeDefined()
+  expect(finishedHostPrivate.spectatorHands[guest1.playerId].map((c: { id: string }) => c.id)).toEqual(['g1-7d'])
+  expect(finishedHostPrivate.spectatorHands[guest2.playerId].map((c: { id: string }) => c.id)).toEqual(['g2-9s', 'g2-Kh'])
+  expect(activeGuest1Private.spectatorHands).toBeUndefined()
+
+  // Resolve warisan: guest1 submits 7d, guest2 passes -> guest1 wins lead & empties hand -> round completes with guest2 as loser
+  room.play(guest1.playerId, ['g1-7d'])
+  room.pass(guest2.playerId)
+
+  const completePublic = (room as any).toPrivate(host.playerId).public
+  expect(completePublic.status).toBe('betweenRounds')
+  expect(completePublic.round.phase).toBe('complete')
+  expect(completePublic.round.dealtHands[host.playerId]).toHaveLength(initialHostDealtCount)
+  expect(completePublic.round.remainingHands[guest2.playerId].map((c: { id: string }) => c.id)).toEqual(['g2-9s', 'g2-Kh'])
   ;(room as any).clearTimers()
 })
