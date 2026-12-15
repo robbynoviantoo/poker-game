@@ -79,6 +79,8 @@ export class Room {
   private status: PublicRoomState['status'] = 'lobby'
   private roundNumber = 0
   private readonly settings: RoomSettings
+  private lastActivityAt: number
+  private allOfflineSince: number | null = null
 
   constructor(
     id: string,
@@ -86,13 +88,64 @@ export class Room {
     hostPlayerId: string,
     displayName: string,
     settings: RoomSettings,
-    private readonly leaderboard: LeaderboardStore
+    private readonly leaderboard: LeaderboardStore,
+    private readonly now: () => number = Date.now
   ) {
     this.id = id
     this.joinCode = joinCode
     this.hostPlayerId = hostPlayerId
     this.displayName = displayName
     this.settings = settings
+    this.lastActivityAt = this.now()
+  }
+
+  private touchActivity(): void {
+    this.lastActivityAt = this.now()
+  }
+
+  private hasOnlinePlayers(): boolean {
+    for (const player of this.players.values()) {
+      if (player.online) return true
+    }
+    return false
+  }
+
+  private syncOfflineState(): void {
+    if (this.isClosed()) {
+      this.allOfflineSince = null
+      return
+    }
+    if (this.hasOnlinePlayers()) {
+      this.allOfflineSince = null
+    } else if (this.allOfflineSince === null) {
+      this.allOfflineSince = this.now()
+    }
+  }
+
+  isExpired(currentTime: number, emptyRoomTtlMs: number, inactiveRoomTtlMs: number): boolean {
+    if (this.isClosed()) return true
+    if (this.allOfflineSince !== null && currentTime - this.allOfflineSince >= emptyRoomTtlMs) {
+      return true
+    }
+    if (currentTime - this.lastActivityAt >= inactiveRoomTtlMs) {
+      return true
+    }
+    return false
+  }
+
+  closeForInactivity(): void {
+    if (this.isClosed()) return
+    this.status = 'closed'
+    this.allOfflineSince = null
+    this.clearTimers()
+    this.broadcastEvent({
+      type: 'roomClosed',
+      payload: { joinCode: this.joinCode, reason: 'inactive', leaderboard: this.getLeaderboard() }
+    })
+    for (const player of this.players.values()) {
+      player.online = false
+      player.socket = undefined
+    }
   }
 
   addHost(displayName: string): { playerId: string; seatCode: string; reconnectToken: string } {
@@ -117,6 +170,8 @@ export class Room {
       offlineMatch.displayName = trimmedName
       offlineMatch.reconnectToken = reconnectToken
       this.leaderboard.registerPlayers(this.id, [{ playerId: offlineMatch.playerId, displayName: trimmedName }])
+      this.touchActivity()
+      this.syncOfflineState()
       return { playerId: offlineMatch.playerId, seatCode: offlineMatch.seatCode, reconnectToken }
     }
     if (this.players.size >= this.settings.seatCount) throw new RoomJoinError('ROOM_FULL', 'Room is full')
@@ -127,15 +182,19 @@ export class Room {
       playerId, seatCode, displayName: trimmedName, reconnectToken, online: true, afk: false, hand: [], roundStatus: 'waiting'
     })
     this.leaderboard.registerPlayers(this.id, [{ playerId, displayName: trimmedName }])
+    this.touchActivity()
+    this.syncOfflineState()
     return { playerId, seatCode, reconnectToken }
   }
 
   attach(playerId: string, token: string, socket: RoomSocket): void {
+    if (this.isClosed()) throw new RoomJoinError('ROOM_UNAVAILABLE', 'Room is no longer available')
     const player = this.requirePlayer(playerId)
     if (player.reconnectToken !== token) throw new RoomJoinError('SESSION_INVALID', 'Saved player session is invalid')
     player.online = true
     player.afk = false
     player.socket = socket
+    this.syncOfflineState()
     if (this.status === 'inRound' && this.round && this.round.phase === 'playing') {
       const activePlayer = this.round.activePlayerId ? this.players.get(this.round.activePlayerId) : undefined
       if (!activePlayer || !activePlayer.online || activePlayer.roundStatus !== 'active' || !hasPlayableCards(activePlayer.hand)) {
@@ -169,6 +228,7 @@ export class Room {
     if (socket && player.socket && player.socket !== socket) return
     player.online = false
     player.socket = undefined
+    this.syncOfflineState()
     if (playerId === this.hostPlayerId) this.transferHost()
     if (this.status === 'inRound' && this.round) {
       if (this.round.phase === 'playing') {
@@ -234,6 +294,7 @@ export class Room {
       this.players.delete(playerId)
       this.round = null
       this.status = 'closed'
+      this.allOfflineSince = null
       this.clearTimers()
       return
     }
@@ -267,6 +328,7 @@ export class Room {
 
     target.socket = undefined
     this.players.delete(targetPlayerId)
+    this.syncOfflineState()
 
     if (wasHost) {
       const remainingPlayers = [...this.players.values()]
@@ -726,6 +788,7 @@ export class Room {
   close(playerId: string): void {
     this.requireHost(playerId)
     this.status = 'closed'
+    this.allOfflineSince = null
     this.clearTimers()
     this.broadcastEvent({ type: 'roomClosed', payload: { joinCode: this.joinCode, leaderboard: this.getLeaderboard() } })
     for (const player of this.players.values()) {
@@ -794,6 +857,10 @@ export class Room {
   }
 
   handle(playerId: string, message: ClientMessage): void {
+    if (this.isClosed()) throw new RoomJoinError('ROOM_UNAVAILABLE', 'Room is no longer available')
+    if (message.type !== 'getRoomLeaderboard' && this.players.has(playerId)) {
+      this.touchActivity()
+    }
     const payload = message.payload ?? {}
     switch (message.type) {
       case 'renameRoom': this.rename(playerId, String(payload.name ?? '')); break
@@ -1281,11 +1348,69 @@ export class Room {
   }
 }
 
+const DEFAULT_EMPTY_ROOM_TTL_MS = Number(process.env.EMPTY_ROOM_TTL_MS || 60_000)
+const DEFAULT_INACTIVE_ROOM_TTL_MS = Number(process.env.INACTIVE_ROOM_TTL_MS || 10 * 60_000)
+const DEFAULT_ROOM_SWEEP_INTERVAL_MS = Number(process.env.ROOM_SWEEP_INTERVAL_MS || 15_000)
+
+export interface RoomManagerOptions {
+  emptyRoomTtlMs?: number
+  inactiveRoomTtlMs?: number
+  sweepIntervalMs?: number
+  now?: () => number
+  onRoomsClosed?: (joinCodes: string[]) => void
+}
+
 export class RoomManager {
   private readonly roomsByCode = new Map<string, Room>()
   private readonly leaderboard = new LeaderboardStore()
+  private readonly emptyRoomTtlMs: number
+  private readonly inactiveRoomTtlMs: number
+  private readonly now: () => number
+  private readonly onRoomsClosed?: (joinCodes: string[]) => void
+  private sweepTimer: ReturnType<typeof setInterval> | null = null
+
+  constructor(options: RoomManagerOptions = {}) {
+    this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? DEFAULT_EMPTY_ROOM_TTL_MS
+    this.inactiveRoomTtlMs = options.inactiveRoomTtlMs ?? DEFAULT_INACTIVE_ROOM_TTL_MS
+    this.now = options.now ?? Date.now
+    this.onRoomsClosed = options.onRoomsClosed
+    const sweepIntervalMs = options.sweepIntervalMs ?? DEFAULT_ROOM_SWEEP_INTERVAL_MS
+    if (sweepIntervalMs > 0) {
+      this.sweepTimer = setInterval(() => {
+        this.pruneInactiveRooms()
+      }, sweepIntervalMs)
+      this.sweepTimer.unref?.()
+    }
+  }
+
+  dispose(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer)
+      this.sweepTimer = null
+    }
+  }
+
+  pruneInactiveRooms(currentTime = this.now()): string[] {
+    const closedCodes: string[] = []
+    for (const [code, room] of this.roomsByCode.entries()) {
+      if (room.isClosed()) {
+        this.roomsByCode.delete(code)
+        continue
+      }
+      if (room.isExpired(currentTime, this.emptyRoomTtlMs, this.inactiveRoomTtlMs)) {
+        room.closeForInactivity()
+        this.roomsByCode.delete(code)
+        closedCodes.push(code)
+      }
+    }
+    if (closedCodes.length > 0) {
+      this.onRoomsClosed?.(closedCodes)
+    }
+    return closedCodes
+  }
 
   createRoom(hostName: string, settings: RoomSettings): { room: Room; player: ReturnType<Room['addHost']> } {
+    this.pruneInactiveRooms()
     if (settings.seatCount < 2 || settings.seatCount > 50) throw new Error('seatCount must be between 2 and 50')
     if (settings.deckCount < 1 || settings.deckCount > 60) throw new Error('deckCount must be between 1 and 60')
     const id = crypto.randomUUID()
@@ -1295,22 +1420,24 @@ export class RoomManager {
       displayName = `pokeran-${Math.floor(100 + Math.random() * 900)}`
     }
     const hostId = crypto.randomUUID()
-    const room = new Room(id, joinCode, hostId, displayName, settings, this.leaderboard)
+    const room = new Room(id, joinCode, hostId, displayName, settings, this.leaderboard, this.now)
     const player = room.addHost(hostName)
     this.roomsByCode.set(joinCode, room)
     return { room, player }
   }
 
   get(joinCode: string): Room {
+    this.pruneInactiveRooms()
     const room = this.roomsByCode.get(joinCode)
     if (!room || room.isClosed()) throw new RoomJoinError('ROOM_UNAVAILABLE', 'Room is no longer available')
     return room
   }
 
   listRooms(): RoomListItem[] {
+    this.pruneInactiveRooms()
     return [...this.roomsByCode.values()]
       .filter((room) => !room.isClosed())
       .map((room) => room.getListItem())
-      .filter((room) => room.availableSeats > 0)
+      .filter((room) => room.onlinePlayers > 0 && room.availableSeats > 0)
   }
 }

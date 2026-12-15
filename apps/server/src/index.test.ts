@@ -1,5 +1,8 @@
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { expect, test } from 'bun:test'
-import { encodePcmWav } from '../../web/src/audio/soundEffects.ts'
+import { evaluateCombination, RANKS, SUITS } from '@pokeran/game'
+import { encodePcmWav, getCardVoiceClipKey } from '../../web/src/audio/soundEffects.ts'
 import { RoomManager } from './rooms.ts'
 import { SoundboardStore } from './soundboard.ts'
 
@@ -713,4 +716,155 @@ test('exposes spectatorHands only to early winners mid-round and exposes all dea
   expect(completePublic.round.dealtHands[host.playerId]).toHaveLength(initialHostDealtCount)
   expect(completePublic.round.remainingHands[guest2.playerId].map((c: { id: string }) => c.id)).toEqual(['g2-9s', 'g2-Kh'])
   ;(room as any).clearTimers()
+})
+
+test('getCardVoiceClipKey maps every playable card combination to an existing female English .m4a file', () => {
+  const voiceDir = resolve(import.meta.dir, '../../web/public/audio/cards')
+  const singleTwo = evaluateCombination([{ id: '0-2-spades', deckIndex: 0, rank: '2', suit: 'spades', playable: true }], null)!
+
+  for (const rank of RANKS) {
+    for (const suit of SUITS) {
+      const single = evaluateCombination([{ id: `0-${rank}-${suit}`, deckIndex: 0, rank, suit, playable: true }], null)!
+      const key = getCardVoiceClipKey(single)!
+      expect(existsSync(resolve(voiceDir, `${key}.m4a`))).toBe(true)
+    }
+    const doubleCombo = evaluateCombination([
+      { id: `0-${rank}-spades`, deckIndex: 0, rank, suit: 'spades', playable: true },
+      { id: `0-${rank}-hearts`, deckIndex: 0, rank, suit: 'hearts', playable: true }
+    ], null)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(doubleCombo)}.m4a`))).toBe(true)
+
+    const tripleCombo = evaluateCombination([
+      { id: `0-${rank}-spades`, deckIndex: 0, rank, suit: 'spades', playable: true },
+      { id: `0-${rank}-hearts`, deckIndex: 0, rank, suit: 'hearts', playable: true },
+      { id: `0-${rank}-diamonds`, deckIndex: 0, rank, suit: 'diamonds', playable: true }
+    ], null)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(tripleCombo)}.m4a`))).toBe(true)
+
+    const fourNormal = evaluateCombination([
+      { id: `0-${rank}-spades`, deckIndex: 0, rank, suit: 'spades', playable: true },
+      { id: `0-${rank}-hearts`, deckIndex: 0, rank, suit: 'hearts', playable: true },
+      { id: `0-${rank}-diamonds`, deckIndex: 0, rank, suit: 'diamonds', playable: true },
+      { id: `0-${rank}-clubs`, deckIndex: 0, rank, suit: 'clubs', playable: true }
+    ], null)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(fourNormal)}.m4a`))).toBe(true)
+
+    const fourBomb = evaluateCombination([
+      { id: `0-${rank}-spades`, deckIndex: 0, rank, suit: 'spades', playable: true },
+      { id: `0-${rank}-hearts`, deckIndex: 0, rank, suit: 'hearts', playable: true },
+      { id: `0-${rank}-diamonds`, deckIndex: 0, rank, suit: 'diamonds', playable: true },
+      { id: `0-${rank}-clubs`, deckIndex: 0, rank, suit: 'clubs', playable: true }
+    ], singleTwo)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(fourBomb)}.m4a`))).toBe(true)
+  }
+
+  for (const suit of SUITS) {
+    const runNormal = evaluateCombination([
+      { id: `0-6-${suit}`, deckIndex: 0, rank: '6', suit, playable: true },
+      { id: `0-7-${suit}`, deckIndex: 0, rank: '7', suit, playable: true },
+      { id: `0-8-${suit}`, deckIndex: 0, rank: '8', suit, playable: true },
+      { id: `0-9-${suit}`, deckIndex: 0, rank: '9', suit, playable: true }
+    ], null)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(runNormal)}.m4a`))).toBe(true)
+
+    const runBomb = evaluateCombination([
+      { id: `0-6-${suit}`, deckIndex: 0, rank: '6', suit, playable: true },
+      { id: `0-7-${suit}`, deckIndex: 0, rank: '7', suit, playable: true },
+      { id: `0-8-${suit}`, deckIndex: 0, rank: '8', suit, playable: true },
+      { id: `0-9-${suit}`, deckIndex: 0, rank: '9', suit, playable: true }
+    ], singleTwo)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(runBomb)}.m4a`))).toBe(true)
+  }
+})
+
+test('hides all-offline rooms immediately, allows reconnect within grace period, and auto-closes after emptyRoomTtlMs', () => {
+  let clock = 1_000_000
+  const closedEvents: string[][] = []
+  const manager = new RoomManager({
+    emptyRoomTtlMs: 60_000,
+    inactiveRoomTtlMs: 600_000,
+    sweepIntervalMs: 0,
+    now: () => clock,
+    onRoomsClosed: (codes) => closedEvents.push(codes)
+  })
+
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const hostSocket = { send() {}, close() {} }
+  room.attach(host.playerId, host.reconnectToken, hostSocket)
+  expect(manager.listRooms().map((item) => item.joinCode)).toContain(room.joinCode)
+
+  // Host closes browser tab -> room immediately disappears from public room list
+  room.detach(host.playerId, hostSocket)
+  expect(manager.listRooms().some((item) => item.joinCode === room.joinCode)).toBe(false)
+
+  // Reconnecting within 60s grace period restores the room
+  clock += 30_000
+  room.reconnect(host.playerId, host.reconnectToken, hostSocket)
+  expect(manager.listRooms().map((item) => item.joinCode)).toContain(room.joinCode)
+
+  // Host disconnects again and stays offline past emptyRoomTtlMs (60s) -> room closes permanently
+  room.detach(host.playerId, hostSocket)
+  clock += 60_000
+  expect(manager.listRooms()).toHaveLength(0)
+  expect(room.isClosed()).toBe(true)
+  expect(closedEvents).toEqual([[room.joinCode]])
+  expect(() => manager.get(room.joinCode)).toThrow('Room is no longer available')
+})
+
+test('auto-closes idle rooms after inactiveRoomTtlMs even with open sockets while human activity keeps active rooms open', () => {
+  let clock = 2_000_000
+  const closedCodes: string[] = []
+  const manager = new RoomManager({
+    emptyRoomTtlMs: 60_000,
+    inactiveRoomTtlMs: 600_000,
+    sweepIntervalMs: 0,
+    now: () => clock,
+    onRoomsClosed: (codes) => closedCodes.push(...codes)
+  })
+
+  const { room: idleRoom, player: idleHost } = manager.createRoom('IdleHost', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const { room: activeRoom, player: activeHost } = manager.createRoom('ActiveHost', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+
+  const idleMessages: string[] = []
+  const activeMessages: string[] = []
+  const idleSocket = { send(msg: string) { idleMessages.push(msg) }, close() {} }
+  const activeSocket = { send(msg: string) { activeMessages.push(msg) }, close() {} }
+  idleRoom.attach(idleHost.playerId, idleHost.reconnectToken, idleSocket)
+  activeRoom.attach(activeHost.playerId, activeHost.reconnectToken, activeSocket)
+
+  // 5 minutes pass: activeHost sends an emote, while idleRoom only does passive leaderboard fetch & socket reconnect
+  clock += 300_000
+  activeRoom.handle(activeHost.playerId, { type: 'sendEmote', payload: { emote: '🔥' } })
+  idleRoom.handle(idleHost.playerId, { type: 'getRoomLeaderboard' })
+  idleRoom.reconnect(idleHost.playerId, idleHost.reconnectToken, idleSocket)
+
+  // Another 5 minutes pass (10 minutes total since idleRoom had any human action)
+  clock += 300_000
+  manager.pruneInactiveRooms()
+
+  expect(idleRoom.isClosed()).toBe(true)
+  expect(activeRoom.isClosed()).toBe(false)
+  expect(closedCodes).toEqual([idleRoom.joinCode])
+  expect(manager.listRooms().map((item) => item.joinCode)).toEqual([activeRoom.joinCode])
+
+  const closedPayload = idleMessages
+    .map((raw) => JSON.parse(raw))
+    .find((msg) => msg.type === 'roomClosed')
+  expect(closedPayload?.payload?.reason).toBe('inactive')
+  expect(closedPayload?.payload?.joinCode).toBe(idleRoom.joinCode)
 })

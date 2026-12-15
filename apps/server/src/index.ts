@@ -3,11 +3,21 @@ import { Elysia } from 'elysia'
 import { RoomJoinError, RoomManager, type ClientMessage } from './rooms.ts'
 import { SoundboardStore } from './soundboard.ts'
 
-const rooms = new RoomManager()
-const soundboard = new SoundboardStore()
 type Connection = { playerId: string; joinCode: string }
 const connections = new Map<string, Connection>()
 const activeSockets = new Set<{ send(message: string): unknown }>()
+const soundboard = new SoundboardStore()
+const rooms = new RoomManager({
+  onRoomsClosed(closedCodes) {
+    const closedSet = new Set(closedCodes)
+    for (const [socketId, conn] of connections.entries()) {
+      if (closedSet.has(conn.joinCode)) {
+        connections.set(socketId, { playerId: '', joinCode: '' })
+      }
+    }
+    broadcastRoomList()
+  }
+})
 const webDist = resolve(import.meta.dir, '../../web/dist')
 
 const corsHeaders = {
@@ -150,6 +160,7 @@ const app = new Elysia()
           }
           connections.set(ws.id, { playerId, joinCode: room.joinCode })
           ws.send(JSON.stringify({ type: 'reconnected', payload: { playerId, joinCode: room.joinCode } }))
+          broadcastRoomList()
           return
         }
         const connection = connections.get(ws.id)
@@ -166,6 +177,7 @@ const app = new Elysia()
               connections.set(socketId, { playerId: '', joinCode: '' })
             }
           }
+          rooms.pruneInactiveRooms()
           broadcastRoomList()
         }
       } catch (error) {
@@ -181,10 +193,15 @@ const app = new Elysia()
     close(ws) {
       activeSockets.delete(ws)
       const connection = connections.get(ws.id)
-      if (connection?.playerId && connection.joinCode) {
-        try { rooms.get(connection.joinCode).detach(connection.playerId, ws) } catch { /* connection already gone */ }
-      }
       connections.delete(ws.id)
+      if (connection?.playerId && connection.joinCode) {
+        try {
+          rooms.get(connection.joinCode).detach(connection.playerId, ws)
+        } catch {
+          // connection or room already gone
+        }
+        broadcastRoomList()
+      }
     }
   })
   // production: serve the Vite build (ponytail: no cache headers/compression, add if traffic matters)

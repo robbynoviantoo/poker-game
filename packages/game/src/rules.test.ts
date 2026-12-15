@@ -7,8 +7,16 @@ const card = (rank: Card['rank'], suit: Card['suit'], id = `${rank}-${suit}`): C
 describe('game rules', () => {
   test('creates decks with one rank-3 source', () => {
     expect(makeDeck(1)).toHaveLength(52)
-    expect(makeDeck(2)).toHaveLength(100)
-    expect(makeDeck(2).filter((item) => item.rank === '3')).toHaveLength(4)
+    const twoDecks = makeDeck(2)
+    expect(twoDecks).toHaveLength(100)
+    const threesInTwoDecks = twoDecks.filter((item) => item.rank === '3')
+    expect(threesInTwoDecks).toHaveLength(4)
+    expect(threesInTwoDecks.every((item) => item.deckIndex === 0)).toBe(true)
+    expect(new Set(threesInTwoDecks.map((item) => item.suit)).size).toBe(4)
+
+    const threeDecks = makeDeck(3)
+    expect(threeDecks).toHaveLength(148)
+    expect(threeDecks.filter((item) => item.rank === '3')).toHaveLength(4)
   })
 
   test('requires runs to use one suit', () => {

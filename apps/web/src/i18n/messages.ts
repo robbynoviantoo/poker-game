@@ -43,6 +43,7 @@ export const messages = {
       disconnected: 'Belum terhubung ke server.',
       actionRejected: 'Aksi ditolak',
       roomClosed: 'Room telah ditutup host.',
+      roomInactiveClosed: 'Room ditutup otomatis karena tidak aktif.',
       playerKicked: 'Anda telah dikeluarkan dari room oleh host.'
     },
     room: {
@@ -55,6 +56,7 @@ export const messages = {
       settingsButton: 'Pengaturan',
       settingsTitle: 'Pengaturan Audio',
       soundEnabledLabel: 'Efek suara aktif',
+      cardVoiceEnabledLabel: 'Suara pembaca kartu (Bahasa Inggris)',
       soundVolumeLabel: 'Volume efek suara',
       bgmEnabledLabel: 'Musik latar (Backsound) aktif',
       bgmVolumeLabel: 'Volume musik latar',
@@ -276,6 +278,7 @@ export const messages = {
       disconnected: 'Not connected to the server.',
       actionRejected: 'Action rejected',
       roomClosed: 'The room was closed by the host.',
+      roomInactiveClosed: 'The room was automatically closed due to inactivity.',
       playerKicked: 'You were removed from the room by the host.'
     },
     room: {
@@ -288,6 +291,7 @@ export const messages = {
       settingsButton: 'Settings',
       settingsTitle: 'Audio Settings',
       soundEnabledLabel: 'Enable sound effects',
+      cardVoiceEnabledLabel: 'Card announcer voice (English)',
       soundVolumeLabel: 'Sound effects volume',
       bgmEnabledLabel: 'Enable background music',
       bgmVolumeLabel: 'Background music volume',

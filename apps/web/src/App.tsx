@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
 import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
 import {
+  announceCardCombination,
   decodeAudioFile,
   encodeTrimmedWav,
   getAllClipVolumes,
   getBacksoundVolume,
   getClipVolume,
   getMutedSoundboardPlayerIds,
+  getPostCardVoiceDelay,
   getSoundVolume,
   isBacksoundEnabled,
+  isCardVoiceEnabled,
   isSoundMuted,
   playAudioSlice,
   playBombExplosionSound,
@@ -29,8 +33,11 @@ import {
   playTurnWarningSound,
   playWarisanWinSound,
   playYourTurnSound,
+  preloadBombCardVoices,
+  preloadHandCardVoices,
   setBacksoundEnabled,
   setBacksoundVolume,
+  setCardVoiceEnabled,
   setClipVolume,
   setSoundMuted,
   setSoundVolume,
@@ -103,6 +110,7 @@ export default function App() {
   const [queuedSkip, setQueuedSkip] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const [soundMuted, setSoundMutedState] = useState(() => isSoundMuted())
+  const [cardVoiceEnabled, setCardVoiceEnabledState] = useState(() => isCardVoiceEnabled())
   const [soundVolume, setSoundVolumeState] = useState(() => getSoundVolume())
   const [bgmEnabled, setBgmEnabledState] = useState(() => isBacksoundEnabled())
   const [bgmVolume, setBgmVolumeState] = useState(() => getBacksoundVolume())
@@ -330,7 +338,8 @@ export default function App() {
           setError(code === 'ROOM_FULL' ? text.errors.roomFull : code === 'ROOM_UNAVAILABLE' ? text.errors.roomUnavailable : message.payload?.message ?? text.errors.actionRejected)
         } else if (message.type === 'roomClosed' || message.type === 'roomEnded') {
           const closedCode = typeof message.payload?.joinCode === 'string' ? message.payload.joinCode : roomRef.current?.public.joinCode
-          resetToHome(text.errors.roomClosed, closedCode)
+          const closeNotice = message.payload?.reason === 'inactive' ? text.errors.roomInactiveClosed : text.errors.roomClosed
+          resetToHome(closeNotice, closedCode)
         } else if (message.type === 'playerKicked') {
           resetToHome(text.errors.playerKicked, roomRef.current?.public.joinCode)
         } else if (message.type === 'roomLeft') {
@@ -489,6 +498,10 @@ export default function App() {
       setLeaderboardDrawerOpen(false)
       return
     }
+    preloadHandCardVoices(room.hand)
+    if (room.public.round?.phase === 'bombWindow') {
+      preloadBombCardVoices()
+    }
     const pub = room.public
     const round = pub.round
     const roundKey = round ? `${pub.roomId}:${round.roundNumber}` : null
@@ -572,6 +585,7 @@ export default function App() {
         } else if (isPoker) {
           playCardsPlayedSound(false)
         }
+        announceCardCombination(latestPlay.combination, isBomb ? 0.02 : 0.035)
         actionSoundPlayed = true
       } else if (roundNum === prev.roundNumber && passedCount > prev.passedCount) {
         playPassSound()
@@ -607,8 +621,13 @@ export default function App() {
             setBombBlast((current) => (current?.key === blastKey ? null : current))
           }, 3200)
           playBombExplosionSound()
+          if (bombEntry?.combination) {
+            announceCardCombination(bombEntry.combination, 0.02)
+          }
         }
-        const fanfareDelay = endedByBomb ? 1.25 : 0.1
+        const fanfareDelay = endedByBomb
+          ? getPostCardVoiceDelay(1.9, 1.48)
+          : (hasNewPlay ? getPostCardVoiceDelay(0.88, 0.1) : 0.1)
         const isLoser = round?.loserPlayerId === room.playerId
         const isWinner = round?.finishedOrder.includes(room.playerId) || Boolean(round?.autoWinnerIds.includes(room.playerId))
         if (isLoser || !isWinner) {
@@ -624,7 +643,7 @@ export default function App() {
           bombModalTimerRef.current = window.setTimeout(() => {
             bombModalTimerRef.current = null
             setRoundResultModalOpen(true)
-          }, 2100)
+          }, 1950)
         } else {
           setRoundResultModalOpen(true)
         }
@@ -771,6 +790,12 @@ export default function App() {
     setSoundMutedState(nextMuted)
   }
 
+  function toggleCardVoice() {
+    const nextEnabled = !cardVoiceEnabled
+    setCardVoiceEnabled(nextEnabled)
+    setCardVoiceEnabledState(nextEnabled)
+  }
+
   function changeSoundVolume(nextPercent: number) {
     setSoundVolume(nextPercent)
     setSoundVolumeState(nextPercent)
@@ -881,10 +906,12 @@ export default function App() {
         {settingsOpen && (
           <SettingsModal
             muted={soundMuted}
+            cardVoiceEnabled={cardVoiceEnabled}
             volume={soundVolume}
             bgmEnabled={bgmEnabled}
             bgmVolume={bgmVolume}
             onToggleMuted={toggleSound}
+            onToggleCardVoice={toggleCardVoice}
             onChangeVolume={changeSoundVolume}
             onToggleBgm={toggleBgm}
             onChangeBgmVolume={changeBgmVolume}
@@ -900,7 +927,8 @@ export default function App() {
   const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
 
   return (
-    <main className={`shell room-shell ${isInRound ? 'in-round' : ''} ${bombBlast ? 'bomb-blast-active' : ''}`}>
+    <>
+      <main className={`shell room-shell ${isInRound ? 'in-round' : ''} ${bombBlast ? 'bomb-blast-active' : ''}`}>
       <header className="topbar">
         <div>
           <p className="eyebrow">{text.room.eyebrow}</p>
@@ -1013,6 +1041,7 @@ export default function App() {
           onPass={() => { setQueuedSkip(false); send('pass') }}
         />
       )}
+      </main>
       {publicRoom.status === 'betweenRounds' && roundResultModalOpen && publicRoom.round && (
         <RoundResultModal
           room={publicRoom}
@@ -1033,12 +1062,14 @@ export default function App() {
       {settingsOpen && (
         <SettingsModal
           muted={soundMuted}
+          cardVoiceEnabled={cardVoiceEnabled}
           volume={soundVolume}
           bgmEnabled={bgmEnabled}
           bgmVolume={bgmVolume}
           currentPlayerName={currentPlayer?.displayName}
           onRenamePlayer={(nextName) => send('renamePlayer', { name: nextName })}
           onToggleMuted={toggleSound}
+          onToggleCardVoice={toggleCardVoice}
           onChangeVolume={changeSoundVolume}
           onToggleBgm={toggleBgm}
           onChangeBgmVolume={changeBgmVolume}
@@ -1102,7 +1133,7 @@ export default function App() {
           </div>
         </div>
       )}
-    </main>
+    </>
   )
 }
 
@@ -1353,7 +1384,7 @@ function RoundHandsReveal({ room, currentPlayerId, compact = false }: { room: Pu
 
 function BombExplosionOverlay({ blast }: { blast: BombBlastState }) {
   const shrapnelAngles = [0, 28, 58, 88, 118, 148, 180, 210, 240, 272, 304, 334]
-  return (
+  const overlay = (
     <div className={`bomb-explosion-overlay ${blast.isVictim ? 'is-victim' : ''}`} role="status" aria-live="assertive">
       <div className="bomb-explosion-flash" aria-hidden="true" />
       {blast.isVictim && (
@@ -1481,6 +1512,7 @@ function BombExplosionOverlay({ blast }: { blast: BombBlastState }) {
       </div>
     </div>
   )
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay
 }
 
 function WarisanResolvedOverlay({ result, isSelfWinner }: { result: InheritanceResult; isSelfWinner: boolean }) {
@@ -2525,24 +2557,28 @@ function LeaderboardDrawer({ roomName, leaderboard, onRefresh, onClose }: { room
 
 function SettingsModal({
   muted,
+  cardVoiceEnabled,
   volume,
   bgmEnabled,
   bgmVolume,
   currentPlayerName,
   onRenamePlayer,
   onToggleMuted,
+  onToggleCardVoice,
   onChangeVolume,
   onToggleBgm,
   onChangeBgmVolume,
   onClose
 }: {
   muted: boolean
+  cardVoiceEnabled: boolean
   volume: number
   bgmEnabled: boolean
   bgmVolume: number
   currentPlayerName?: string
   onRenamePlayer?: (nextName: string) => void
   onToggleMuted: () => void
+  onToggleCardVoice: () => void
   onChangeVolume: (value: number) => void
   onToggleBgm: () => void
   onChangeBgmVolume: (value: number) => void
@@ -2614,6 +2650,10 @@ function SettingsModal({
             <label className="checkbox settings-toggle">
               <input type="checkbox" checked={!muted} onChange={onToggleMuted} />
               <span>{text.room.soundEnabledLabel}</span>
+            </label>
+            <label className="checkbox settings-toggle">
+              <input type="checkbox" checked={cardVoiceEnabled && !muted} disabled={muted} onChange={onToggleCardVoice} />
+              <span>{text.room.cardVoiceEnabledLabel}</span>
             </label>
             <div className="volume-control">
               <div className="volume-label-row">

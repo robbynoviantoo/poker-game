@@ -3291,13 +3291,17 @@ input:focus {
 
 /* Full-screen Bomb Detonation Visual */
 .room-shell.bomb-blast-active {
-  animation: bombCameraShake .68s cubic-bezier(.36, .07, .19, .97) .36s both;
+  animation: bombCameraShake .68s cubic-bezier(.36, .07, .19, .97) .36s;
 }
 
 .bomb-explosion-overlay {
   position: fixed;
-  inset: 0;
-  z-index: 68;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 120;
   pointer-events: none;
   display: grid;
   place-items: center;
@@ -3306,13 +3310,13 @@ input:focus {
 }
 
 .bomb-explosion-overlay.is-victim {
-  box-shadow: inset 0 0 160px rgba(235, 38, 22, .75);
+  box-shadow: inset 0 0 200px rgba(235, 38, 22, .82);
 }
 
 .bomb-explosion-flash {
   position: absolute;
   inset: 0;
-  background: radial-gradient(circle at 50% 46%, rgba(255, 250, 224, .96) 0%, rgba(255, 146, 43, .78) 32%, rgba(196, 26, 16, .62) 65%, rgba(12, 10, 12, .85) 100%);
+  background: radial-gradient(circle at 50% 48%, rgba(255, 250, 224, .97) 0%, rgba(255, 146, 43, .82) 34%, rgba(196, 26, 16, .66) 68%, rgba(12, 10, 12, .88) 100%);
   opacity: 0;
   animation: bombDetonationFlash 2.8s cubic-bezier(.16, .88, .24, 1) forwards;
 }
@@ -3328,16 +3332,21 @@ input:focus {
 }
 
 .bomb-explosion-stage {
-  position: relative;
-  width: min(740px, 96vw);
-  aspect-ratio: 640 / 520;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   display: grid;
   place-items: center;
+  animation: bombCameraShake .68s cubic-bezier(.36, .07, .19, .97) .36s;
 }
 
 .bomb-explosion-svg {
-  width: 100%;
-  height: 100%;
+  width: max(100vw, 123.1vh);
+  width: max(100vw, 123.1dvh);
+  height: 100vh;
+  height: 100dvh;
+  flex-shrink: 0;
   overflow: visible;
 }
 
@@ -3450,7 +3459,7 @@ input:focus {
 }
 
 @keyframes bombCameraShake {
-  0%, 100% { transform: translate3d(0, 0, 0); }
+  0%, 100% { transform: none; }
   12% { transform: translate3d(-13px, 9px, 0) rotate(-.7deg); }
   25% { transform: translate3d(12px, -10px, 0) rotate(.7deg); }
   38% { transform: translate3d(-10px, -6px, 0) rotate(-.5deg); }
@@ -3509,41 +3518,41 @@ input:focus {
 }
 
 @keyframes bombShockwaveExpand {
-  0% { transform: scale(.14); opacity: 1; stroke-width: 16; }
-  70% { opacity: .7; }
-  100% { transform: scale(1.38); opacity: 0; stroke-width: 1.5; }
+  0% { transform: scale(.16); opacity: 1; stroke-width: 16; }
+  68% { opacity: .76; }
+  100% { transform: scale(2.35); opacity: 0; stroke-width: 1.5; }
 }
 
 @keyframes bombStarburstPulse {
-  0% { transform: scale(.18) rotate(-14deg); opacity: 1; }
-  22% { transform: scale(1.12) rotate(5deg); opacity: 1; }
-  55% { transform: scale(.98) rotate(9deg); opacity: .9; }
-  100% { transform: scale(1.22) rotate(14deg); opacity: 0; }
+  0% { transform: scale(.2) rotate(-14deg); opacity: 1; }
+  22% { transform: scale(1.28) rotate(5deg); opacity: 1; }
+  55% { transform: scale(1.12) rotate(9deg); opacity: .92; }
+  100% { transform: scale(1.52) rotate(14deg); opacity: 0; }
 }
 
 @keyframes bombStarburstCore {
-  0% { transform: scale(.15) rotate(12deg); opacity: 1; }
-  20% { transform: scale(1.15) rotate(-6deg); opacity: 1; }
-  60% { transform: scale(.92) rotate(-10deg); opacity: .82; }
-  100% { transform: scale(.55) rotate(-14deg); opacity: 0; }
+  0% { transform: scale(.16) rotate(12deg); opacity: 1; }
+  20% { transform: scale(1.3) rotate(-6deg); opacity: 1; }
+  60% { transform: scale(1.04) rotate(-10deg); opacity: .85; }
+  100% { transform: scale(.65) rotate(-14deg); opacity: 0; }
 }
 
 @keyframes bombCoreFlash {
-  0% { transform: scale(.3); opacity: 1; }
-  25% { transform: scale(1.4); opacity: 1; }
-  100% { transform: scale(.4); opacity: 0; }
+  0% { transform: scale(.32); opacity: 1; }
+  25% { transform: scale(1.65); opacity: 1; }
+  100% { transform: scale(.45); opacity: 0; }
 }
 
 @keyframes bombSmokeBillow {
-  0% { transform: scale(.25); opacity: 0; }
-  18% { opacity: .9; }
-  100% { transform: scale(1.55); opacity: 0; }
+  0% { transform: scale(.28); opacity: 0; }
+  18% { opacity: .92; }
+  100% { transform: scale(1.88); opacity: 0; }
 }
 
 @keyframes bombShrapnelBurst {
-  0% { transform: scale(.2); opacity: 1; }
-  55% { opacity: .95; }
-  100% { transform: scale(1.45); opacity: 0; }
+  0% { transform: scale(.22); opacity: 1; }
+  55% { opacity: .96; }
+  100% { transform: scale(1.88); opacity: 0; }
 }
 
 @keyframes bombCalloutSlam {
@@ -3727,6 +3736,51 @@ input:focus {
   border-color: rgba(223, 182, 110, .38);
 }
 
+.hand-dock.is-spectator:not(.mode-hidden) .hand-heading {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.hand-dock.is-spectator .hand-heading > :first-child {
+  width: 100%;
+  min-width: 0;
+}
+
+.hand-dock.is-spectator .hand-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.hand-dock.is-spectator .seat-winner-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hand-dock.is-spectator .hand-hint {
+  white-space: normal;
+  line-height: 1.4;
+}
+
+.hand-dock.is-spectator:not(.mode-hidden) .hand-heading .action-buttons {
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  white-space: normal;
+}
+
+.hand-dock.is-spectator .hand-heading .spectator-filter-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  flex-wrap: wrap;
+  overflow-x: visible;
+}
+
 .spectator-filter-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -3743,6 +3797,7 @@ input:focus {
   background: rgba(15, 29, 31, .72);
   color: #cfe0dc;
   font: 500 .74rem 'DM Mono', monospace;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -3762,7 +3817,7 @@ input:focus {
   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
   gap: 10px;
   margin-top: 10px;
-  max-height: 250px;
+  max-height: clamp(140px, 28vh, 220px);
   overflow-y: auto;
   padding-right: 2px;
 }
@@ -4103,6 +4158,7 @@ input:focus {
 
 @media (prefers-reduced-motion: reduce) {
   .room-shell.bomb-blast-active,
+  .bomb-explosion-stage,
   .bomb-svg-drop,
   .bomb-fuse-spark,
   .bomb-shockwave-outer,

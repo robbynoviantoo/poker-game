@@ -1,13 +1,17 @@
+import type { Card, Combination, Rank } from '@pokeran/game'
+
 const MUTE_STORAGE_KEY = 'pokeran:soundMuted'
 const VOLUME_STORAGE_KEY = 'pokeran:soundVolume'
 const CLIP_VOLUMES_STORAGE_KEY = 'pokeran:clipVolumes'
 const MUTED_SOUNDBOARD_PLAYERS_STORAGE_KEY = 'pokeran:mutedSoundboardPlayers'
 const BGM_ENABLED_STORAGE_KEY = 'pokeran:bgmEnabled'
 const BGM_VOLUME_STORAGE_KEY = 'pokeran:bgmVolume'
+const CARD_VOICE_ENABLED_STORAGE_KEY = 'pokeran:cardVoiceEnabled'
 
 let audioContext: AudioContext | null = null
 let masterGainNode: GainNode | null = null
 let mediaGainNode: GainNode | null = null
+let voiceBusNode: GainNode | null = null
 let compressorNode: DynamicsCompressorNode | null = null
 let noiseBuffer: AudioBuffer | null = null
 let bgmAudio: HTMLAudioElement | null = null
@@ -37,6 +41,13 @@ let muted = (() => {
     return false
   }
 })()
+let cardVoiceEnabled = (() => {
+  try {
+    return window.localStorage.getItem(CARD_VOICE_ENABLED_STORAGE_KEY) !== 'false'
+  } catch {
+    return true
+  }
+})()
 let volumePercent = (() => {
   try {
     const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY)
@@ -56,6 +67,11 @@ function currentGainValue(): number {
 function currentMediaGainValue(): number {
   if (muted || volumePercent <= 0) return 0
   return Math.min(1.5, Math.max(0, volumePercent / 100))
+}
+
+function currentVoiceGainValue(): number {
+  if (muted || volumePercent <= 0) return 0
+  return Math.min(1.6, Math.max(0, (volumePercent / 100) * 1.18))
 }
 
 function perceptualClipGain(percent: number): number {
@@ -85,6 +101,10 @@ function getAudioContext(): AudioContext | null {
     mediaGainNode = audioContext.createGain()
     mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
     mediaGainNode.connect(audioContext.destination)
+
+    voiceBusNode = audioContext.createGain()
+    voiceBusNode.gain.setValueAtTime(currentVoiceGainValue(), audioContext.currentTime)
+    voiceBusNode.connect(audioContext.destination)
   }
   if (audioContext.state === 'suspended') void audioContext.resume().catch(() => {})
   return audioContext
@@ -96,6 +116,10 @@ function getOutputNode(ctx: AudioContext): AudioNode {
 
 function getMediaOutputNode(ctx: AudioContext): AudioNode {
   return mediaGainNode ?? ctx.destination
+}
+
+function getVoiceOutputNode(ctx: AudioContext): AudioNode {
+  return voiceBusNode ?? ctx.destination
 }
 
 function getNoiseBuffer(ctx: AudioContext): AudioBuffer {
@@ -131,6 +155,9 @@ export function setSoundMuted(nextMuted: boolean): void {
   if (audioContext && mediaGainNode) {
     mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
   }
+  if (audioContext && voiceBusNode) {
+    voiceBusNode.gain.setValueAtTime(currentVoiceGainValue(), audioContext.currentTime)
+  }
   if (!nextMuted) unlockAudio()
 }
 
@@ -146,6 +173,9 @@ export function setSoundVolume(nextPercent: number): void {
   }
   if (audioContext && mediaGainNode) {
     mediaGainNode.gain.setValueAtTime(currentMediaGainValue(), audioContext.currentTime)
+  }
+  if (audioContext && voiceBusNode) {
+    voiceBusNode.gain.setValueAtTime(currentVoiceGainValue(), audioContext.currentTime)
   }
   if (!muted && volumePercent > 0) unlockAudio()
 }
@@ -298,6 +328,24 @@ export function syncBacksoundPlayback(): void {
 
 export function isBacksoundEnabled(): boolean {
   return bgmEnabled
+}
+
+export function isCardVoiceEnabled(): boolean {
+  return cardVoiceEnabled
+}
+
+export function setCardVoiceEnabled(nextEnabled: boolean): void {
+  cardVoiceEnabled = nextEnabled
+  try {
+    window.localStorage.setItem(CARD_VOICE_ENABLED_STORAGE_KEY, String(nextEnabled))
+  } catch {
+    // ignore storage errors
+  }
+  if (!nextEnabled) {
+    stopActiveCardVoice()
+  } else if (!muted) {
+    unlockAudio()
+  }
 }
 
 export function getBacksoundVolume(): number {
@@ -541,13 +589,205 @@ export function playPassSound(): void {
   playNoiseBurst(0.045, 780, 1.8, 0.05)
 }
 
+const NATURAL_RUN_ORDER: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']
+const cardVoiceBufferCache = new Map<string, AudioBuffer>()
+const cardVoiceInflight = new Map<string, Promise<AudioBuffer | null>>()
+let activeCardVoice: { source: AudioBufferSourceNode; gain: GainNode; endsAt: number } | null = null
+let cardVoiceGeneration = 0
+let pendingCardVoiceReservedUntil = 0
+
+function stopActiveCardVoice(): void {
+  pendingCardVoiceReservedUntil = 0
+  if (!activeCardVoice) return
+  const current = activeCardVoice
+  activeCardVoice = null
+  try {
+    if (audioContext) {
+      const now = audioContext.currentTime
+      current.gain.gain.cancelScheduledValues(now)
+      current.gain.gain.setValueAtTime(Math.max(0.0001, current.gain.gain.value), now)
+      current.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.025)
+      current.source.stop(now + 0.03)
+    } else {
+      current.source.stop()
+    }
+  } catch {
+    // source already ended
+  }
+}
+
+export function getCardVoiceClipKey(combination: Combination): string | null {
+  const { cards, type, highRank, isBomb } = combination
+  if (!cards || cards.length === 0) return null
+
+  if (isBomb || type === 'bomb') {
+    const sameRank = new Set(cards.map((c) => c.rank)).size === 1
+    return sameRank ? `bomb_four_${cards[0].rank}` : `bomb_run_${cards[0].suit}`
+  }
+  if (type === 'single') {
+    return `single_${cards[0].rank}_${cards[0].suit}`
+  }
+  if (type === 'double') {
+    return `double_${highRank}`
+  }
+  if (type === 'triple') {
+    return `triple_${highRank}`
+  }
+  if (type === 'four') {
+    return `four_${highRank}`
+  }
+  if (type === 'run') {
+    const sorted = [...cards].sort((a, b) => NATURAL_RUN_ORDER.indexOf(a.rank) - NATURAL_RUN_ORDER.indexOf(b.rank))
+    const lowRank = sorted[0]?.rank
+    const topRank = sorted[sorted.length - 1]?.rank
+    const suit = sorted[0]?.suit
+    if (!lowRank || !topRank || !suit) return null
+    return `run_${lowRank}_${topRank}_${suit}`
+  }
+  return null
+}
+
+function loadCardVoiceBuffer(clipKey: string): Promise<AudioBuffer | null> {
+  const cached = cardVoiceBufferCache.get(clipKey)
+  if (cached) return Promise.resolve(cached)
+  const inflight = cardVoiceInflight.get(clipKey)
+  if (inflight) return inflight
+  const ctx = getAudioContext()
+  if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null)
+
+  const promise = fetch(`/audio/cards/${encodeURIComponent(clipKey)}.m4a`)
+    .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Card voice fetch failed'))))
+    .then((raw) => ctx.decodeAudioData(raw.slice(0)))
+    .then((decoded) => {
+      cardVoiceBufferCache.set(clipKey, decoded)
+      return decoded
+    })
+    .catch(() => null)
+    .finally(() => {
+      cardVoiceInflight.delete(clipKey)
+    })
+
+  cardVoiceInflight.set(clipKey, promise)
+  return promise
+}
+
+export function preloadHandCardVoices(hand: Card[]): void {
+  if (muted || !cardVoiceEnabled || !audioContext) return
+  const keys = new Set<string>()
+  const rankCounts = new Map<Rank, number>()
+  for (const card of hand) {
+    if (card.playable === false) continue
+    keys.add(`single_${card.rank}_${card.suit}`)
+    rankCounts.set(card.rank, (rankCounts.get(card.rank) ?? 0) + 1)
+  }
+  for (const [rank, count] of rankCounts.entries()) {
+    if (count >= 2) keys.add(`double_${rank}`)
+    if (count >= 3) keys.add(`triple_${rank}`)
+    if (count >= 4) {
+      keys.add(`four_${rank}`)
+      keys.add(`bomb_four_${rank}`)
+    }
+  }
+  for (const key of keys) {
+    if (!cardVoiceBufferCache.has(key) && !cardVoiceInflight.has(key)) {
+      void loadCardVoiceBuffer(key)
+    }
+  }
+}
+
+const ALL_BOMB_VOICE_KEYS = [
+  'bomb_four_3', 'bomb_four_4', 'bomb_four_5', 'bomb_four_6', 'bomb_four_7',
+  'bomb_four_8', 'bomb_four_9', 'bomb_four_10', 'bomb_four_J', 'bomb_four_Q',
+  'bomb_four_K', 'bomb_four_A', 'bomb_four_2',
+  'bomb_run_spades', 'bomb_run_hearts', 'bomb_run_diamonds', 'bomb_run_clubs'
+] as const
+
+/** Preloads bomb voice clips during the 10s bombWindow so victims hear the bomb callout at 0ms lag. */
+export function preloadBombCardVoices(): void {
+  if (muted || !cardVoiceEnabled || !audioContext) return
+  for (const key of ALL_BOMB_VOICE_KEYS) {
+    if (!cardVoiceBufferCache.has(key) && !cardVoiceInflight.has(key)) {
+      void loadCardVoiceBuffer(key)
+    }
+  }
+}
+
+/** Returns delay (in seconds) that waits until any active/pending card voice announcement finishes cleanly. */
+export function getPostCardVoiceDelay(minDelaySeconds: number, fallbackWhenVoiceOff = 0.1): number {
+  if (muted || !cardVoiceEnabled || volumePercent <= 0) return fallbackWhenVoiceOff
+  const ctx = getAudioContext()
+  if (!ctx) return minDelaySeconds
+  const activeEnd = Math.max(activeCardVoice?.endsAt ?? 0, pendingCardVoiceReservedUntil)
+  const remaining = activeEnd > ctx.currentTime ? (activeEnd - ctx.currentTime + 0.08) : 0
+  return Math.max(minDelaySeconds, remaining)
+}
+
+/** Female English casino dealer voice announcing the played card combination (with automatic cutoff on rapid plays). */
+export function announceCardCombination(combination: Combination, delaySeconds = 0.03): boolean {
+  if (muted || !cardVoiceEnabled || volumePercent <= 0) return false
+  const clipKey = getCardVoiceClipKey(combination)
+  if (!clipKey) return false
+  const ctx = getAudioContext()
+  if (!ctx) return false
+
+  cardVoiceGeneration += 1
+  const gen = cardVoiceGeneration
+  stopActiveCardVoice()
+
+  const startPlayback = (buffer: AudioBuffer, extraDelay = 0) => {
+    if (gen !== cardVoiceGeneration || muted || !cardVoiceEnabled || volumePercent <= 0) return
+    const playCtx = getAudioContext()
+    if (!playCtx) return
+    const startAt = playCtx.currentTime + Math.max(0, extraDelay)
+    const source = playCtx.createBufferSource()
+    source.buffer = buffer
+    const voiceGain = playCtx.createGain()
+    voiceGain.gain.setValueAtTime(0.95, startAt)
+    source.connect(voiceGain)
+    voiceGain.connect(getVoiceOutputNode(playCtx))
+    const entry = { source, gain: voiceGain, endsAt: startAt + buffer.duration }
+    activeCardVoice = entry
+    pendingCardVoiceReservedUntil = entry.endsAt
+    source.onended = () => {
+      if (activeCardVoice === entry) activeCardVoice = null
+    }
+    source.start(startAt)
+  }
+
+  const cached = cardVoiceBufferCache.get(clipKey)
+  if (cached) {
+    if (ctx.state === 'suspended') {
+      pendingCardVoiceReservedUntil = ctx.currentTime + cached.duration + 0.1
+      void ctx.resume().then(() => startPlayback(cached, 0.01)).catch(() => {})
+    } else {
+      startPlayback(cached, delaySeconds)
+    }
+    return true
+  }
+
+  const isBombVoice = clipKey.startsWith('bomb_')
+  pendingCardVoiceReservedUntil = ctx.currentTime + (isBombVoice ? 1.82 : 0.92)
+  void loadCardVoiceBuffer(clipKey).then((buffer) => {
+    if (!buffer) {
+      if (gen === cardVoiceGeneration) pendingCardVoiceReservedUntil = 0
+      return
+    }
+    if (ctx.state === 'suspended') {
+      void ctx.resume().then(() => startPlayback(buffer, 0)).catch(() => {})
+    } else {
+      startPlayback(buffer, 0)
+    }
+  })
+  return true
+}
+
 function startYourTurnVoice(ctx: AudioContext, buffer: AudioBuffer, delaySeconds = 0): void {
   const source = ctx.createBufferSource()
   source.buffer = buffer
   const voiceGain = ctx.createGain()
-  voiceGain.gain.setValueAtTime(0.75, ctx.currentTime + delaySeconds)
+  voiceGain.gain.setValueAtTime(0.92, ctx.currentTime + delaySeconds)
   source.connect(voiceGain)
-  voiceGain.connect(getOutputNode(ctx))
+  voiceGain.connect(getVoiceOutputNode(ctx))
   source.start(ctx.currentTime + delaySeconds)
 }
 
@@ -562,15 +802,20 @@ export function playYourTurnSound(delaySeconds = 0): void {
     const d = delaySeconds + extraDelay
     playTone('sine', 523.25, 523.25, 0.11, 0.045, d)
     playTone('sine', 659.25, 659.25, 0.15, 0.055, d + 0.075)
+    const activeEnd = Math.max(activeCardVoice?.endsAt ?? 0, pendingCardVoiceReservedUntil)
+    const afterCardVoiceDelay = activeEnd > ctx.currentTime ? (activeEnd - ctx.currentTime + 0.06) : 0
+    const voiceDelay = Math.max(d + 0.06, afterCardVoiceDelay)
     if (yourTurnVoiceBuffer) {
-      startYourTurnVoice(ctx, yourTurnVoiceBuffer, d + 0.06)
+      startYourTurnVoice(ctx, yourTurnVoiceBuffer, voiceDelay)
       return
     }
     void preloadYourTurnVoice().then((buffer) => {
       if (!buffer || muted || volumePercent <= 0) return
       const freshCtx = getAudioContext()
       if (!freshCtx) return
-      startYourTurnVoice(freshCtx, buffer, 0)
+      const freshEnd = Math.max(activeCardVoice?.endsAt ?? 0, pendingCardVoiceReservedUntil)
+      const waitMore = freshEnd > freshCtx.currentTime ? (freshEnd - freshCtx.currentTime + 0.05) : 0
+      startYourTurnVoice(freshCtx, buffer, waitMore)
     })
   }
 
@@ -686,15 +931,15 @@ export function playBombExplosionSound(): void {
 /** Dramatic game-over defeat horn & timpani sting when the round ends with a loser. */
 export function playRoundLoseSound(delaySeconds = 0): void {
   // Opening low timpani hit
-  playTone('sine', 124, 49, 0.38, 0.18, delaySeconds)
-  playNoiseBurst(0.09, 420, 1.4, 0.09, delaySeconds)
+  playTone('sine', 124, 49, 0.4, 0.22, delaySeconds)
+  playNoiseBurst(0.095, 420, 1.4, 0.11, delaySeconds)
 
   // Descending "wah-wah-wah-waaaah" muted brass cadence
-  playFilteredHorn(392.0, 382.0, 0.22, 0.105, delaySeconds + 0.04, 1400)     // G4
-  playFilteredHorn(369.99, 359.0, 0.22, 0.105, delaySeconds + 0.27, 1320)    // F#4
-  playFilteredHorn(349.23, 338.0, 0.24, 0.11, delaySeconds + 0.50, 1240)     // F4
-  playFilteredHorn(329.63, 233.08, 0.78, 0.13, delaySeconds + 0.76, 1080)    // E4 sliding down to Bb3
-  playTone('triangle', 164.81, 116.54, 0.82, 0.12, delaySeconds + 0.76)      // Low harmony tail
+  playFilteredHorn(392.0, 382.0, 0.23, 0.14, delaySeconds + 0.04, 1450)      // G4
+  playFilteredHorn(369.99, 359.0, 0.23, 0.14, delaySeconds + 0.27, 1360)     // F#4
+  playFilteredHorn(349.23, 338.0, 0.25, 0.145, delaySeconds + 0.50, 1280)    // F4
+  playFilteredHorn(329.63, 233.08, 0.82, 0.17, delaySeconds + 0.76, 1120)    // E4 sliding down to Bb3
+  playTone('triangle', 164.81, 116.54, 0.86, 0.15, delaySeconds + 0.76)      // Low harmony tail
 }
 
 /** Celebratory round-finale fanfare for winners, or defeat horn cadence for the loser. */
