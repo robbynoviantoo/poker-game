@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomChatMessage, type RoomListItem } from '@pokeran/game'
+import { canBeat, evaluateCombination, findFirstBombIds, getBeatingCardIds, hasBomb, nextPlayer, sortHand, type Card, type InheritanceResult, type PlayRecord, type PrivateRoomState, type PublicRoomState, type RoomChatMessage, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
 import {
   getPreloadedAssetObjectUrl,
@@ -55,6 +55,22 @@ import {
 } from './audio/soundEffects.ts'
 
 type PlayerSession = { room: string; playerId: string; playerName: string; reconnectToken: string }
+type OptimisticAction =
+  | {
+      kind: 'play'
+      roomId: string
+      roundNumber: number
+      cardIds: string[]
+      cardKey: string
+      play: PlayRecord
+      submittedAt: number
+    }
+  | {
+      kind: 'pass'
+      roomId: string
+      roundNumber: number
+      submittedAt: number
+    }
 const sessionKey = 'pokeran:session'
 const saveSession = (session: PlayerSession) => window.localStorage.setItem(sessionKey, JSON.stringify(session))
 const readSession = (): PlayerSession | null => {
@@ -144,6 +160,8 @@ export default function App() {
   const [unreadChatCount, setUnreadChatCount] = useState(0)
   const [chatPopups, setChatPopups] = useState<RoomChatMessage[]>([])
   const [seatChatBubbles, setSeatChatBubbles] = useState<Record<string, RoomChatMessage>>({})
+  const [optimisticAction, setOptimisticAction] = useState<OptimisticAction | null>(null)
+  const [pendingRaceAction, setPendingRaceAction] = useState(false)
   const [assetProgress, setAssetProgress] = useState<GameAssetProgress>(() => {
     const cached = isGameBundleCached()
     return {
@@ -169,7 +187,7 @@ export default function App() {
   mutedSoundboardIdsRef.current = mutedSoundboardIds
   const lastSoundboardPlayerIdRef = useRef<string | null>(null)
   const optimisticSoundboardRef = useRef<{ clipId: string; at: number } | null>(null)
-  const optimisticPlaySoundAtRef = useRef<number>(0)
+  const suppressedServerSoundRef = useRef<{ kind: 'play'; cardKey: string; at: number } | { kind: 'pass'; at: number } | null>(null)
   const lastTurnSplashKeyRef = useRef<string | null>(null)
   const animatedRoundsRef = useRef<Set<string>>(new Set())
   const lastWarnedTurnRef = useRef<string | null>(null)
@@ -238,9 +256,22 @@ export default function App() {
     }
   }, [])
 
+  useEffect(() => {
+    if (!optimisticAction && !pendingRaceAction) return
+    const timer = window.setTimeout(() => {
+      setOptimisticAction(null)
+      setPendingRaceAction(false)
+      suppressedServerSoundRef.current = null
+    }, 3500)
+    return () => window.clearTimeout(timer)
+  }, [optimisticAction, pendingRaceAction])
+
   function exitRoomToHome(bannerError: string, closedJoinCode?: string, wsClient: WebSocket | null = socket) {
     clearSession()
     setRoom(null)
+    setOptimisticAction(null)
+    setPendingRaceAction(false)
+    suppressedServerSoundRef.current = null
     setLeaderboard([])
     setSelectedCards([])
     setQueuedSkip(false)
@@ -316,7 +347,11 @@ export default function App() {
       }
 
       ws.onclose = () => {
-        if (activeWs === ws) setConnected(false)
+        if (activeWs === ws) {
+          setConnected(false)
+          setOptimisticAction(null)
+          setPendingRaceAction(false)
+        }
         if (!disposed) {
           if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
           reconnectTimer = window.setTimeout(connect, 1500)
@@ -338,6 +373,8 @@ export default function App() {
             return
           }
           setRoom(snapshot)
+          setOptimisticAction(null)
+          setPendingRaceAction(false)
           const self = snapshot.public.players.find((player) => player.playerId === snapshot.playerId)
           if (self?.displayName) setPlayerName((prev) => (prev === self.displayName ? prev : self.displayName))
           saveSession({ room: snapshot.public.joinCode, playerId: snapshot.playerId, playerName: self?.displayName ?? '', reconnectToken: snapshot.reconnectToken })
@@ -428,6 +465,9 @@ export default function App() {
             }, 2850)
           }
         } else if (message.type === 'actionRejected') {
+          setOptimisticAction(null)
+          setPendingRaceAction(false)
+          suppressedServerSoundRef.current = null
           const code = message.payload?.code
           if (code === 'SESSION_INVALID') {
             // saved room no longer exists: silently drop it and return to home if somehow still viewing stale room state
@@ -525,36 +565,105 @@ export default function App() {
     window.setTimeout(() => setInviteCopied(false), 1800)
   }
 
-  const publicRoom = room?.public
-  const currentPlayer = publicRoom?.players.find((player) => player.playerId === room?.playerId)
+  const displayRoom = useMemo<PrivateRoomState | null>(() => {
+    if (!room || !optimisticAction) return room
+    const pub = room.public
+    const round = pub.round
+    if (
+      !round
+      || pub.roomId !== optimisticAction.roomId
+      || round.roundNumber !== optimisticAction.roundNumber
+      || pub.status !== 'inRound'
+      || round.phase !== 'playing'
+    ) {
+      return room
+    }
+
+    const playerIds = pub.players.map((p) => p.playerId)
+    if (optimisticAction.kind === 'play') {
+      const removedSet = new Set(optimisticAction.cardIds)
+      const nextHand = room.hand.filter((card) => !removedSet.has(card.id))
+      const selfPlayableLeft = nextHand.filter((card) => card.playable !== false).length
+      const nextPlayers = pub.players.map((player) => (
+        player.playerId === room.playerId
+          ? { ...player, cardCount: Math.max(0, nextHand.length) }
+          : player
+      ))
+      const passedSet = new Set(round.passedPlayerIds)
+      const predictedNext = nextPlayer(playerIds, room.playerId, (id) => {
+        const target = nextPlayers.find((p) => p.playerId === id)
+        if (!target || target.spectatorOnly || target.roundStatus !== 'active' || passedSet.has(id)) return false
+        return id === room.playerId ? selfPlayableLeft > 0 : target.cardCount > 0
+      })
+      return {
+        ...room,
+        hand: nextHand,
+        public: {
+          ...pub,
+          players: nextPlayers,
+          round: {
+            ...round,
+            lastPlay: optimisticAction.play,
+            leadPlayerId: room.playerId,
+            activePlayerId: predictedNext ?? round.activePlayerId,
+            turnMode: 'respond'
+          }
+        }
+      }
+    }
+
+    const nextPassedIds = round.passedPlayerIds.includes(room.playerId)
+      ? round.passedPlayerIds
+      : [...round.passedPlayerIds, room.playerId]
+    const passedSet = new Set(nextPassedIds)
+    const predictedNext = nextPlayer(playerIds, room.playerId, (id) => {
+      const target = pub.players.find((p) => p.playerId === id)
+      return Boolean(target && !target.spectatorOnly && target.roundStatus === 'active' && !passedSet.has(id) && target.cardCount > 0)
+    })
+    return {
+      ...room,
+      public: {
+        ...pub,
+        round: {
+          ...round,
+          passedPlayerIds: nextPassedIds,
+          activePlayerId: predictedNext ?? round.activePlayerId
+        }
+      }
+    }
+  }, [room, optimisticAction])
+
+  const publicRoom = displayRoom?.public
+  const currentPlayer = publicRoom?.players.find((player) => player.playerId === displayRoom?.playerId)
   const isHost = currentPlayer?.isHost ?? false
   const isHostSpectator = Boolean(currentPlayer?.spectatorOnly)
   const isPaused = Boolean(publicRoom?.round?.paused)
-  const isLoser = publicRoom?.round?.loserPlayerId === room?.playerId
+  const isLoser = publicRoom?.round?.loserPlayerId === displayRoom?.playerId
   const canStartNextRound = Boolean(isLoser || isHost)
   const inBombWindow = publicRoom?.round?.phase === 'bombWindow'
   const inInheritance = publicRoom?.round?.phase === 'inheritance'
   const bombWindowKey = inBombWindow && publicRoom?.round?.bombWindowDeadline
     ? `${publicRoom.roomId}:${publicRoom.round.roundNumber}:${publicRoom.round.bombWindowDeadline}`
     : null
-  const isTurn = !isHostSpectator && !isPaused && publicRoom?.round?.activePlayerId === room?.playerId && !inBombWindow && !inInheritance
-  const hasSubmittedInheritance = Boolean(room?.playerId && publicRoom?.round?.inheritanceSubmittedIds?.includes(room.playerId))
-  const hasPassedInheritance = Boolean(room?.playerId && publicRoom?.round?.inheritancePassedIds?.includes(room.playerId))
+  const isTurn = !isHostSpectator && !isPaused && !optimisticAction && publicRoom?.round?.activePlayerId === displayRoom?.playerId && !inBombWindow && !inInheritance
+  const hasSubmittedInheritance = Boolean(displayRoom?.playerId && publicRoom?.round?.inheritanceSubmittedIds?.includes(displayRoom.playerId))
+  const hasPassedInheritance = Boolean(displayRoom?.playerId && publicRoom?.round?.inheritancePassedIds?.includes(displayRoom.playerId))
   const canSetorInheritance = Boolean(
     !isHostSpectator
     && !isPaused
     && inInheritance
     && currentPlayer?.roundStatus === 'active'
-    && publicRoom?.round?.leadPlayerId !== room?.playerId
+    && publicRoom?.round?.leadPlayerId !== displayRoom?.playerId
     && !hasSubmittedInheritance
     && !hasPassedInheritance
   )
-  const canBombNow = Boolean(!isHostSpectator && !isPaused && inBombWindow && currentPlayer?.roundStatus === 'active' && publicRoom?.round?.leadPlayerId !== room?.playerId && hasBomb(room?.hand ?? []))
+  const canBombNow = Boolean(!isHostSpectator && !isPaused && inBombWindow && currentPlayer?.roundStatus === 'active' && publicRoom?.round?.leadPlayerId !== displayRoom?.playerId && hasBomb(displayRoom?.hand ?? []))
   const showBombPrompt = Boolean(canBombNow && bombWindowKey && declinedBombKey !== bombWindowKey)
-  const canPlay = !isHostSpectator && !isPaused && ((isTurn && currentPlayer?.roundStatus === 'active') || canBombNow || canSetorInheritance)
+  const canPlay = !isHostSpectator && !isPaused && !optimisticAction && !pendingRaceAction && ((isTurn && currentPlayer?.roundStatus === 'active') || canBombNow || canSetorInheritance)
   const canQueueSkip = Boolean(
     !isHostSpectator
     && !isPaused
+    && !optimisticAction
     && publicRoom?.status === 'inRound'
     && currentPlayer?.roundStatus === 'active'
     && !canPlay
@@ -573,7 +682,7 @@ export default function App() {
     && (publicRoom.round?.playHistory.length ?? 0) === 0
     && (publicRoom.round?.finishedOrder.length ?? 0) === 0
     && (publicRoom.round?.passedPlayerIds.length ?? 0) === 0
-    && ((room?.hand.length ?? 0) > 0 || isHostSpectator)
+    && ((displayRoom?.hand.length ?? 0) > 0 || isHostSpectator)
   )
   const isDealing = Boolean((currentRoundKey && dealingState?.key === currentRoundKey) || willStartFreshDeal)
   const turnSplashMode = publicRoom?.round?.turnMode === 'lead' ? text.room.leadMode : text.room.respondMode
@@ -659,6 +768,18 @@ export default function App() {
         }
         const isBomb = Boolean(latestPlay.combination.isBomb)
         const isPoker = !isBomb && latestPlay.combination.highRank === '2'
+        const latestCardKey = [...latestPlay.cards.map((c) => c.id)].sort().join(',')
+        const suppressed = suppressedServerSoundRef.current
+        const isOptimisticConfirmed = Boolean(
+          suppressed
+          && suppressed.kind === 'play'
+          && latestPlay.playerId === room.playerId
+          && suppressed.cardKey === latestCardKey
+          && Date.now() - suppressed.at < 3500
+        )
+        if (isOptimisticConfirmed) {
+          suppressedServerSoundRef.current = null
+        }
         if (isBomb) {
           bombTriggeredThisUpdate = true
           const victimId = latestPlay.bombedPlayerId ?? round?.loserPlayerId ?? ''
@@ -676,28 +797,34 @@ export default function App() {
             setBombBlast((current) => (current?.key === blastKey ? null : current))
           }, 3200)
           playBombExplosionSound()
-        } else if (isPoker) {
-          const burstKey = `${latestPlay.playerId}-${latestPlay.playedAt}`
+        } else if (isPoker && !isOptimisticConfirmed) {
+          const burstKey = `${roundNum}-${latestPlay.playerId}-${latestCardKey}`
           setPokerFireBurst({ key: burstKey, cards: latestPlay.cards, playerId: latestPlay.playerId, playedAt: latestPlay.playedAt })
           window.setTimeout(() => {
             setPokerFireBurst((current) => (current?.key === burstKey ? null : current))
           }, 4200)
           playPokerFireSfx()
         }
-        const usedOptimisticPlay = latestPlay.playerId === room.playerId && Date.now() - optimisticPlaySoundAtRef.current < 2000
-        if (usedOptimisticPlay) optimisticPlaySoundAtRef.current = 0
-        const isOpponentPoker = isPoker && latestPlay.playerId !== room.playerId
-        if (isOpponentPoker) {
-          playPokerGrandSound()
-        } else if (!usedOptimisticPlay && (!isPoker && !isBomb)) {
-          playCardsPlayedSound(false)
-        } else if (!usedOptimisticPlay && isPoker) {
-          playCardsPlayedSound(false)
+        if (!isOptimisticConfirmed) {
+          const isOpponentPoker = isPoker && latestPlay.playerId !== room.playerId
+          if (isOpponentPoker) {
+            playPokerGrandSound()
+          } else if (!isPoker && !isBomb) {
+            playCardsPlayedSound(false)
+          } else if (isPoker) {
+            playCardsPlayedSound(false)
+          }
+          announceCardCombination(latestPlay.combination, isBomb ? 0.02 : 0.035)
         }
-        announceCardCombination(latestPlay.combination, isBomb ? 0.02 : 0.035)
         actionSoundPlayed = true
       } else if (roundNum === prev.roundNumber && passedCount > prev.passedCount) {
-        playPassSound()
+        const suppressed = suppressedServerSoundRef.current
+        const isOptimisticPass = Boolean(suppressed && suppressed.kind === 'pass' && Date.now() - suppressed.at < 3500)
+        if (isOptimisticPass) {
+          suppressedServerSoundRef.current = null
+        } else {
+          playPassSound()
+        }
         actionSoundPlayed = true
       }
 
@@ -823,6 +950,13 @@ export default function App() {
       if (autoSkipKeyRef.current !== turnKey) {
         autoSkipKeyRef.current = turnKey
         setQueuedSkip(false)
+        setOptimisticAction({
+          kind: 'pass',
+          roomId: pub.roomId,
+          roundNumber: round.roundNumber,
+          submittedAt: Date.now()
+        })
+        suppressedServerSoundRef.current = { kind: 'pass', at: Date.now() }
         playPassSound()
         send('pass')
       }
@@ -1034,7 +1168,7 @@ export default function App() {
         )}
       </main>
     )
-  } else if (publicRoom && room) {
+  } else if (publicRoom && room && displayRoom) {
     const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
 
     pageContent = (
@@ -1127,7 +1261,7 @@ export default function App() {
       {publicRoom.status === 'inRound' && publicRoom.round && (
         <GameTable
           room={publicRoom}
-          privateState={room}
+          privateState={displayRoom}
           isHost={isHost}
           selectedCards={selectedCards}
           setSelectedCards={setSelectedCards}
@@ -1177,15 +1311,96 @@ export default function App() {
           }}
           onClearQueuedSkip={() => setQueuedSkip(false)}
           onPlay={() => {
-            setQueuedSkip(false)
-            if (selectedCards.length > 0) {
-              optimisticPlaySoundAtRef.current = Date.now()
-              playCardsPlayedSound(false)
+            if (!room || !room.public.round || selectedCards.length === 0) return
+            if (inBombWindow || inInheritance) {
+              if (pendingRaceAction) return
+              setPendingRaceAction(true)
+              playCardSelectSound()
+              setQueuedSkip(false)
+              send('playCards', { cardIds: selectedCards })
+              setSelectedCards([])
+              return
             }
+
+            if (isTurn && currentPlayer?.roundStatus === 'active') {
+              const cardById = new Map(room.hand.map((card) => [card.id, card]))
+              const chosenCards = selectedCards
+                .map((id) => cardById.get(id))
+                .filter((card): card is Card => Boolean(card && card.playable !== false))
+              if (chosenCards.length === selectedCards.length) {
+                const previousCombo = room.public.round.turnMode === 'respond'
+                  ? (room.public.round.lastPlay?.combination ?? null)
+                  : null
+                const combination = evaluateCombination(chosenCards, previousCombo)
+                const isLegal = Boolean(
+                  combination
+                  && !combination.isBomb
+                  && (!previousCombo || canBeat(previousCombo, combination))
+                )
+                if (isLegal && combination) {
+                  const sortedCardKey = [...selectedCards].sort().join(',')
+                  const playedAt = Date.now()
+                  const optimisticPlay: PlayRecord = {
+                    playerId: room.playerId,
+                    cards: chosenCards,
+                    combination,
+                    playedAt
+                  }
+                  setOptimisticAction({
+                    kind: 'play',
+                    roomId: room.public.roomId,
+                    roundNumber: room.public.round.roundNumber,
+                    cardIds: selectedCards,
+                    cardKey: sortedCardKey,
+                    play: optimisticPlay,
+                    submittedAt: playedAt
+                  })
+                  suppressedServerSoundRef.current = { kind: 'play', cardKey: sortedCardKey, at: playedAt }
+                  if (combination.highRank === '2') {
+                    const burstKey = `${room.public.round.roundNumber}-${room.playerId}-${sortedCardKey}`
+                    setPokerFireBurst({ key: burstKey, cards: chosenCards, playerId: room.playerId, playedAt })
+                    window.setTimeout(() => {
+                      setPokerFireBurst((current) => (current?.key === burstKey ? null : current))
+                    }, 4200)
+                    playPokerFireSfx()
+                  }
+                  playCardsPlayedSound(false)
+                  announceCardCombination(combination, 0.035)
+                }
+              }
+            }
+
+            setQueuedSkip(false)
             send('playCards', { cardIds: selectedCards })
             setSelectedCards([])
           }}
-          onPass={() => { setQueuedSkip(false); send('pass') }}
+          onPass={() => {
+            if (!room || !room.public.round) return
+            if (inInheritance) {
+              if (pendingRaceAction) return
+              setPendingRaceAction(true)
+              setQueuedSkip(false)
+              send('pass')
+              return
+            }
+            if (isTurn && currentPlayer?.roundStatus === 'active' && !inBombWindow && room.public.round.lastPlay) {
+              const nowAt = Date.now()
+              setOptimisticAction({
+                kind: 'pass',
+                roomId: room.public.roomId,
+                roundNumber: room.public.round.roundNumber,
+                submittedAt: nowAt
+              })
+              suppressedServerSoundRef.current = { kind: 'pass', at: nowAt }
+              playPassSound()
+              setQueuedSkip(false)
+              setSelectedCards([])
+              send('pass')
+              return
+            }
+            setQueuedSkip(false)
+            send('pass')
+          }}
         />
       )}
       </main>
@@ -2508,7 +2723,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                 <div className="board-cards-stack">
                   <div
                     className={`played-cards ${isBombPlay ? 'bomb' : ''} ${isPokerPlay ? 'is-poker' : ''} ${isBurstOnly ? 'poker-burst' : ''} ${isWarisanBurst ? 'is-warisan-win' : ''}`}
-                    key={`${boardPlayerId}-${boardPlayedAt}-${boardCards.map((c) => c.id).join(',')}`}
+                    key={`${room.round?.roundNumber ?? 0}-${boardPlayerId}-${boardCards.map((c) => c.id).join(',')}`}
                   >
                     {boardCards.map((card, index) => {
                       const spread = boardCards.length > 1 ? index - (boardCards.length - 1) / 2 : 0
