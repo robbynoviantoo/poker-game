@@ -1345,3 +1345,117 @@ test('gives opening turn at least 20s on round start and reverts to configured i
   expect(remaining30Ms).toBeLessThanOrEqual(30_500)
   ;(room30 as any).clearTimers()
 })
+
+test('uses n-player point leaderboard (n - rank, 0 for loser), removes departed players, excludes waiting newcomers from n, and lets waiting newcomers spectate hands', () => {
+  let clock = 8_000_000
+  const manager = new RoomManager({ sweepIntervalMs: 0, now: () => clock })
+  const { room, player: p1 } = manager.createRoom('P1', {
+    deckCount: 2,
+    seatCount: 12,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+
+  const players = [p1]
+  for (let idx = 2; idx <= 9; idx += 1) {
+    players.push(room.addPlayer(`p${idx}`, `P${idx}`))
+  }
+
+  const msgsById = new Map<string, string[]>()
+  for (const player of players) {
+    const msgs: string[] = []
+    msgsById.set(player.playerId, msgs)
+    room.attach(player.playerId, player.reconnectToken, { send(raw: string) { msgs.push(raw) }, close() {} })
+  }
+
+  // Start round with n = 9 active participants
+  room.startRound(p1.playerId)
+
+  // Assign deterministic hands for all 9 players
+  const cardDefs = [
+    { id: 'c1', rank: '4', suit: 'spades' },
+    { id: 'c2', rank: '5', suit: 'spades' },
+    { id: 'c3', rank: '6', suit: 'spades' },
+    { id: 'c4', rank: '7', suit: 'spades' },
+    { id: 'c5', rank: '8', suit: 'spades' },
+    { id: 'c6', rank: '9', suit: 'spades' },
+    { id: 'c7', rank: '10', suit: 'spades' },
+    { id: 'c8', rank: 'J', suit: 'spades' }
+  ] as const
+  for (let i = 0; i < 8; i += 1) {
+    const def = cardDefs[i]
+    ;(room as any).players.get(players[i].playerId).hand = [
+      { id: def.id, deckIndex: 0, rank: def.rank, suit: def.suit, playable: true }
+    ]
+  }
+  ;(room as any).players.get(players[8].playerId).hand = [
+    { id: 'c9a', deckIndex: 0, rank: 'Q', suit: 'clubs', playable: true },
+    { id: 'c9b', deckIndex: 0, rank: 'K', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.playersOrder = players.map((p) => p.playerId)
+  ;(room as any).round.activePlayerId = p1.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  // Play P1 first card so P1 exits round and triggers waiting-less spectator or active hand updates cleanly?
+  // Wait: first test newcomer joining mid-round BEFORE all finish, while P1..P9 are active!
+  const newcomer = room.addPlayer('p10', 'Newcomer')
+  const newcomerMsgs: string[] = []
+  room.attach(newcomer.playerId, newcomer.reconnectToken, { send(raw: string) { newcomerMsgs.push(raw) }, close() {} })
+
+  const newcomerPrivate = (room as any).toPrivate(newcomer.playerId)
+  expect(newcomerPrivate.public.players.find((p: { playerId: string }) => p.playerId === newcomer.playerId)?.roundStatus).toBe('waiting')
+  expect(newcomerPrivate.spectatorHands).toBeDefined()
+  expect(Object.keys(newcomerPrivate.spectatorHands)).toHaveLength(9)
+  expect(newcomerPrivate.spectatorHands[players[8].playerId].map((c: { id: string }) => c.id)).toEqual(['c9a', 'c9b'])
+
+  // Waiting newcomer's mid-round chat is isolated as spectator-only chat (no spoilers to active players)
+  msgsById.get(p1.playerId)!.length = 0
+  room.handle(newcomer.playerId, { type: 'sendChat', payload: { text: 'Wah P9 pegang Q K!' } })
+  expect(msgsById.get(p1.playerId)!.some((raw) => JSON.parse(raw).type === 'roomChat')).toBe(false)
+  expect(newcomerMsgs.some((raw) => {
+    const msg = JSON.parse(raw)
+    return msg.type === 'roomChat' && msg.payload.spectatorOnly === true
+  })).toBe(true)
+
+  // Now play out P1..P8 in sequence -> P1 wins #1, ..., P8 finishes #8, P9 loses (#9)
+  for (let i = 0; i < 8; i += 1) {
+    ;(room as any).round.activePlayerId = players[i].playerId
+    ;(room as any).round.lastPlay = null
+    ;(room as any).round.turnMode = 'lead'
+    room.play(players[i].playerId, [cardDefs[i].id])
+    if ((room as any).status === 'inRound' && (room as any).round?.phase === 'inheritance') {
+      ;(room as any).resolveInheritance()
+    }
+  }
+
+  // Round completed with n = 9 playing participants (newcomer was waiting, NOT counted in n)
+  const board = room.getLeaderboard() as Array<{ playerId: string; points: number; rounds: number; wins: number; losses: number }>
+  const byId = new Map(board.map((row) => [row.playerId, row]))
+  for (let i = 0; i < 8; i += 1) {
+    expect(byId.get(players[i].playerId)?.points).toBe(9 - (i + 1)) // 8, 7, 6, 5, 4, 3, 2, 1
+    expect(byId.get(players[i].playerId)?.rounds).toBe(1)
+    expect(byId.get(players[i].playerId)?.losses).toBe(0)
+  }
+  expect(byId.get(players[0].playerId)?.wins).toBe(1)
+  expect(byId.get(players[8].playerId)?.points).toBe(0)
+  expect(byId.get(players[8].playerId)?.losses).toBe(1)
+  expect(byId.get(newcomer.playerId)?.points).toBe(0)
+  expect(byId.get(newcomer.playerId)?.rounds).toBe(0)
+  expect((room as any).toPrivate(players[1].playerId).public.topLeaderPlayerId).toBe(p1.playerId)
+
+  // P1 leaves room -> disappears from leaderboard & topLeaderPlayerId shifts to P2 (7 pts)
+  room.leave(p1.playerId)
+  const afterLeaveBoard = room.getLeaderboard() as Array<{ playerId: string; points: number }>
+  expect(afterLeaveBoard.some((row) => row.playerId === p1.playerId)).toBe(false)
+  expect(afterLeaveBoard[0].playerId).toBe(players[1].playerId)
+  expect(afterLeaveBoard[0].points).toBe(7)
+  expect((room as any).toPrivate(players[1].playerId).public.topLeaderPlayerId).toBe(players[1].playerId)
+
+  // Host (P2 or whoever) or P2 transferred host / kicking P3 removes P3 from leaderboard too
+  room.transferHostTo((room as any).toPrivate(players[1].playerId).public.hostPlayerId, players[1].playerId)
+  room.kickPlayer(players[1].playerId, players[2].playerId)
+  const afterKickBoard = room.getLeaderboard() as Array<{ playerId: string }>
+  expect(afterKickBoard.some((row) => row.playerId === players[2].playerId)).toBe(false)
+  ;(room as any).clearTimers()
+})

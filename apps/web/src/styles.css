@@ -2,6 +2,7 @@
 
 :root {
   color: #f4f0e8;
+  color-scheme: dark;
   background: #0e171b;
   font-family: 'Space Grotesk', sans-serif;
   font-synthesis: none;
@@ -9,6 +10,36 @@
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(223, 182, 110, .42) rgba(10, 20, 23, .65);
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: rgba(10, 20, 23, .62);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(223, 182, 110, .54), rgba(182, 138, 72, .42));
+  border-radius: 999px;
+  border: 1.5px solid rgba(10, 20, 23, .72);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(246, 213, 143, .78), rgba(223, 182, 110, .68));
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background: rgba(246, 213, 143, .88);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 html,
@@ -783,33 +814,96 @@ input:focus {
   color: #fff6f4;
 }
 
-.seat-host-btn {
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(223, 182, 110, .48);
-  background: rgba(223, 182, 110, .14);
-  color: #f6d58f;
-  font: 600 .66rem 'DM Mono', monospace;
-  line-height: 1.4;
+.seat-card.host-manageable {
+  cursor: context-menu;
+}
+
+.seat-context-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: transparent;
+}
+
+.seat-context-menu {
+  position: fixed;
+  z-index: 96;
+  width: 228px;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid rgba(223, 182, 110, .44);
+  background: rgba(13, 25, 28, .97);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, .62), 0 0 0 1px rgba(223, 182, 110, .1);
+  display: grid;
+  gap: 4px;
+  animation: seatContextPop .14s cubic-bezier(.16, .9, .26, 1) both;
+}
+
+@keyframes seatContextPop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.seat-context-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+  color: #f4efe6;
+  font-size: .8rem;
+}
+
+.seat-context-header strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
 }
 
-.seat-host-btn:hover:not(:disabled) {
-  border-color: #f0ca7d;
-  background: rgba(223, 182, 110, .28);
-  color: #fff5d9;
+.seat-context-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #f6d58f;
+  text-align: left;
+  font-size: .82rem;
+  font-weight: 600;
+  transition: background-color .14s ease, color .14s ease;
 }
 
-.seat-host-btn.confirm {
-  border-color: #f0ca7d;
-  background: #dfb66e;
-  color: #182322;
+.seat-context-item:hover:not(:disabled) {
+  background: rgba(223, 182, 110, .18);
+  color: #fff3d1;
 }
 
-.seat-host-btn:disabled {
-  opacity: .42;
+.seat-context-item:disabled {
+  opacity: .48;
   cursor: not-allowed;
+}
+
+.seat-context-item > span {
+  display: grid;
+  gap: 1px;
+}
+
+.seat-context-sub {
+  color: #8ea5a0;
+  font-size: .68rem;
+  font-weight: 400;
 }
 
 .between-players-heading {
@@ -3006,8 +3100,8 @@ input:focus {
 
 .leaderboard-row {
   display: grid;
-  grid-template-columns: 35px minmax(0, 1fr) 70px 70px;
-  gap: 8px;
+  grid-template-columns: 36px minmax(0, 1fr) auto auto;
+  gap: 10px;
   align-items: center;
   padding: 10px 0;
   border-bottom: 1px solid rgba(255, 255, 255, .08);
@@ -3031,6 +3125,19 @@ input:focus {
 
 .leaderboard-row strong {
   text-align: right;
+}
+
+.leaderboard-points {
+  color: #f6d58f;
+  font: 700 .8rem 'DM Mono', monospace;
+  white-space: nowrap;
+}
+
+.leaderboard-record {
+  color: #8fa6a1;
+  font: 500 .72rem 'DM Mono', monospace;
+  text-align: right;
+  white-space: nowrap;
 }
 
 .history-empty {
@@ -3724,8 +3831,7 @@ input:focus {
     height: 32px;
   }
 
-  .seat-kick-btn,
-  .seat-host-btn {
+  .seat-kick-btn {
     min-height: 30px;
     padding: 4px 10px;
   }
@@ -5775,6 +5881,7 @@ input:focus {
   .seat-chat-bubble,
   .chat-toast-bubble,
   .room-chat-panel,
+  .seat-context-menu,
   .game-loader-emblem span,
   .game-loader-bar-fill {
     animation: none !important;

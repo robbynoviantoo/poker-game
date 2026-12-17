@@ -113,9 +113,8 @@ export const messages = {
       kickButton: 'Kick',
       kickConfirmButton: 'Yakin?',
       kickPlayerTitle: (name: string) => `Keluarkan ${name} dari room`,
-      transferHostButton: 'Jadikan Host',
-      transferHostConfirmButton: 'Pindah?',
-      transferHostTitle: (name: string) => `Jadikan ${name} sebagai Room Master`,
+      transferHostMenuAction: 'Jadikan Room Master',
+      transferHostContextHint: 'Klik kanan untuk pindahkan Room Master',
       transferHostOfflineTitle: 'Pemain sedang offline',
       hidePanel: 'Sembunyikan',
       showPlayersButton: (count: number) => `▸ Pemain (${count})`,
@@ -277,9 +276,12 @@ export const messages = {
       editNameLabel: 'Nama Pemain (In-Game)',
       editNameHint: 'Ubah nama pemain',
       saveNameButton: 'Simpan Nama',
-      nameSavedNote: 'Nama berhasil diperbarui & disinkronkan ke leaderboard.'
+      nameSavedNote: 'Nama berhasil diperbarui & disinkronkan ke leaderboard.',
+      waitingSpectatorBadge: 'Menunggu ronde berikutnya'
     },
     leaderboard: {
+      points: (count: number) => `${count} poin`,
+      record: (wins: number, losses: number) => `${wins}M · ${losses}K`,
       wins: (count: number) => `${count} menang`,
       losses: (count: number) => `${count} kalah`
     },
@@ -405,9 +407,8 @@ export const messages = {
       kickButton: 'Kick',
       kickConfirmButton: 'Confirm?',
       kickPlayerTitle: (name: string) => `Remove ${name} from the room`,
-      transferHostButton: 'Make Host',
-      transferHostConfirmButton: 'Confirm?',
-      transferHostTitle: (name: string) => `Transfer Room Master to ${name}`,
+      transferHostMenuAction: 'Make Room Master',
+      transferHostContextHint: 'Right-click to transfer Room Master',
       transferHostOfflineTitle: 'Player is offline',
       hidePanel: 'Hide',
       showPlayersButton: (count: number) => `▸ Players (${count})`,
@@ -569,9 +570,12 @@ export const messages = {
       editNameLabel: 'Player Name (In-Game)',
       editNameHint: 'Edit player name',
       saveNameButton: 'Save Name',
-      nameSavedNote: 'Name updated and synced to leaderboard.'
+      nameSavedNote: 'Name updated and synced to leaderboard.',
+      waitingSpectatorBadge: 'Waiting for next round'
     },
     leaderboard: {
+      points: (count: number) => `${count} pts`,
+      record: (wins: number, losses: number) => `${wins}W · ${losses}L`,
       wins: (count: number) => `${count} wins`,
       losses: (count: number) => `${count} losses`
     },

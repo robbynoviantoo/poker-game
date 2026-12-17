@@ -127,7 +127,7 @@ export class Room {
     }
     const entries = this.leaderboard.get(this.id)
     const topActive = entries.find((entry) => this.players.has(entry.playerId))
-    this.topLeaderPlayerId = topActive && topActive.wins > 0 ? topActive.playerId : null
+    this.topLeaderPlayerId = topActive && topActive.points > 0 ? topActive.playerId : null
   }
 
   private touchActivity(): void {
@@ -278,11 +278,8 @@ export class Room {
         this.scheduleTurn()
       }
     }
-    if (this.status === 'betweenRounds') {
-      this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() })
-    }
     this.sendTo(playerId, { type: 'roomChatHistory', payload: this.getVisibleChatHistory(player) })
-    this.broadcast()
+    this.broadcast({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
   }
 
   detach(playerId: string, socket?: RoomSocket): void {
@@ -469,7 +466,9 @@ export class Room {
       }
     }
 
+    this.leaderboard.removePlayer(this.id, targetPlayerId)
     this.refreshHallOfFame()
+    this.broadcastEvent({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
     this.broadcast({ type: 'playerRemoved', payload: { playerId: targetPlayerId, displayName: target.displayName } })
   }
 
@@ -1188,8 +1187,10 @@ export class Room {
     round.bombWindowDeadline = null
     round.turnMode = null
     this.applyPendingSettings()
-    const playingParticipants = [...this.players.values()].filter((player) => !player.spectatorOnly)
-    this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), playingParticipants)
+    const roundParticipants = round.playersOrder
+      .map((id) => this.players.get(id))
+      .filter((player): player is Player => Boolean(player && !player.spectatorOnly))
+    this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), roundParticipants)
     this.lastLoserPlayerId = round.loserPlayerId ?? null
     this.refreshHallOfFame()
     this.broadcastEvent({ type: 'roomChatHistory', payload: [...this.chatHistory] })
@@ -1592,7 +1593,7 @@ export class Room {
     const canSpectateOpponents = this.status === 'inRound'
       && Boolean(this.round)
       && !player.spectatorOnly
-      && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
+      && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner' || player.roundStatus === 'waiting')
     const spectatorHands = canSpectateOpponents
       ? Object.fromEntries(
           [...this.players.values()]
@@ -1615,7 +1616,7 @@ export class Room {
     return this.status === 'inRound'
       && Boolean(this.round)
       && !player.spectatorOnly
-      && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
+      && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner' || player.roundStatus === 'waiting')
   }
 
   private getVisibleChatHistory(viewer: Player): RoomChatMessage[] {

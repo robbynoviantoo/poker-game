@@ -9,6 +9,7 @@ export interface LeaderboardEntry {
   rounds: number
   wins: number
   losses: number
+  points: number
 }
 
 export class LeaderboardStore {
@@ -72,12 +73,36 @@ export class LeaderboardStore {
   recordRound(roomId: string, round: RoundSnapshot, players: Array<{ playerId: string; displayName: string }>): void {
     this.registerPlayers(roomId, players)
     const now = Date.now()
+    const totalPlayers = players.length
+    const participantIds = new Set(players.map((player) => player.playerId))
     const placements = new Map<string, { placement: number; reason: string; points: number }>()
-    round.autoWinnerIds.forEach((playerId, index) => placements.set(playerId, { placement: index + 1, reason: 'auto-win', points: 3 }))
-    round.finishedOrder.forEach((playerId, index) => placements.set(playerId, { placement: round.autoWinnerIds.length + index + 1, reason: 'finished', points: 2 }))
-    if (round.loserPlayerId) {
+
+    let nextPlacement = 1
+    for (const playerId of round.autoWinnerIds) {
+      if (!participantIds.has(playerId) || playerId === round.loserPlayerId || placements.has(playerId)) continue
+      const placement = nextPlacement
+      nextPlacement += 1
+      placements.set(playerId, {
+        placement,
+        reason: 'auto-win',
+        points: Math.max(0, totalPlayers - placement)
+      })
+    }
+
+    for (const playerId of round.finishedOrder) {
+      if (!participantIds.has(playerId) || playerId === round.loserPlayerId || placements.has(playerId)) continue
+      const placement = nextPlacement
+      nextPlacement += 1
+      placements.set(playerId, {
+        placement,
+        reason: 'finished',
+        points: Math.max(0, totalPlayers - placement)
+      })
+    }
+
+    if (round.loserPlayerId && participantIds.has(round.loserPlayerId)) {
       const loseReason = round.winnerReason === 'bombed' || round.winnerReason === 'last-card-two' ? round.winnerReason : 'last-player'
-      placements.set(round.loserPlayerId, { placement: players.length, reason: loseReason, points: 0 })
+      placements.set(round.loserPlayerId, { placement: Math.max(1, totalPlayers), reason: loseReason, points: 0 })
     }
 
     const insert = this.database.prepare(`
@@ -87,7 +112,7 @@ export class LeaderboardStore {
     `)
     const transaction = this.database.transaction(() => {
       for (const player of players) {
-        const result = placements.get(player.playerId) ?? { placement: players.length, reason: 'not-ranked', points: 0 }
+        const result = placements.get(player.playerId) ?? { placement: Math.max(1, totalPlayers), reason: 'not-ranked', points: 0 }
         insert.run(roomId, player.playerId, player.displayName, round.roundNumber, result.placement, result.reason, result.points, now)
       }
     })
@@ -99,14 +124,25 @@ export class LeaderboardStore {
       SELECT roster.player_id AS playerId, roster.display_name AS displayName,
         COUNT(results.round_number) AS rounds,
         COALESCE(SUM(CASE WHEN results.placement = 1 THEN 1 ELSE 0 END), 0) AS wins,
-        COALESCE(SUM(CASE WHEN results.result_reason IN ('last-player', 'bombed', 'last-card-two') THEN 1 ELSE 0 END), 0) AS losses
+        COALESCE(SUM(CASE WHEN results.result_reason IN ('last-player', 'bombed', 'last-card-two') THEN 1 ELSE 0 END), 0) AS losses,
+        COALESCE(SUM(results.points), 0) AS points
       FROM room_players AS roster
       LEFT JOIN round_results AS results
         ON results.room_id = roster.room_id AND results.player_id = roster.player_id
       WHERE roster.room_id = ?
       GROUP BY roster.player_id, roster.display_name
-      ORDER BY wins DESC, losses ASC, displayName ASC
+      ORDER BY points DESC, wins DESC, losses ASC, displayName ASC
     `).all(roomId) as LeaderboardEntry[]
+  }
+
+  removePlayer(roomId: string, playerId: string): void {
+    const deleteResults = this.database.prepare('DELETE FROM round_results WHERE room_id = ? AND player_id = ?')
+    const deletePlayer = this.database.prepare('DELETE FROM room_players WHERE room_id = ? AND player_id = ?')
+    const transaction = this.database.transaction(() => {
+      deleteResults.run(roomId, playerId)
+      deletePlayer.run(roomId, playerId)
+    })
+    transaction()
   }
 
   deleteRoom(roomId: string): void {

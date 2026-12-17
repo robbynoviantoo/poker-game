@@ -100,7 +100,7 @@ const suitNames: Record<Card['suit'], string> = {
 
 type View = 'home' | 'room' | 'soundboard'
 type HomeMode = 'create' | 'rooms'
-type LeaderboardEntry = { playerId: string; displayName: string; rounds: number; wins: number; losses: number }
+type LeaderboardEntry = { playerId: string; displayName: string; rounds: number; wins: number; losses: number; points: number }
 type SoundboardClip = { id: string; name: string; mimeType: string; durationSeconds: number; volumePercent?: number; createdAt: number }
 type FloatingReaction = { id: string; kind: 'emote' | 'soundboard'; playerId: string; displayName: string; label: string; offsetX: number; driftX: number }
 type BombBlastState = { key: string; bomberName: string; victimName: string; isVictim: boolean; cards: Card[] }
@@ -1555,7 +1555,7 @@ export default function App() {
         room={publicRoom}
         currentPlayerId={room.playerId}
         isSpectatorChatMode={Boolean(
-          isInRound && !isHostSpectator && (currentPlayer?.roundStatus === 'finished' || currentPlayer?.roundStatus === 'autoWinner')
+          isInRound && !isHostSpectator && (currentPlayer?.roundStatus === 'finished' || currentPlayer?.roundStatus === 'autoWinner' || currentPlayer?.roundStatus === 'waiting')
         )}
         messages={chatMessages}
         popups={chatPopups}
@@ -2264,10 +2264,34 @@ function SeatGrid({
   onTransferHost?: (playerId: string) => void
 }) {
   const [confirmKickId, setConfirmKickId] = useState<string | null>(null)
-  const [confirmHostId, setConfirmHostId] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ playerId: string; x: number; y: number } | null>(null)
+  const longPressTimerRef = useRef<number | null>(null)
   const inRound = room.status === 'inRound'
   const activePlayerId = inRound ? room.round?.activePlayerId : null
   const winners = [...(room.round?.autoWinnerIds ?? []), ...(room.round?.finishedOrder ?? [])]
+  const menuPlayer = contextMenu ? room.players.find((player) => player.playerId === contextMenu.playerId) ?? null : null
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current)
+      longPressTimerRef.current = null
+    }
+  }
+
+  const openContextMenu = (playerId: string, clientX: number, clientY: number) => {
+    const menuWidth = 228
+    const menuHeight = 108
+    const pad = 10
+    const maxX = Math.max(pad, window.innerWidth - menuWidth - pad)
+    const maxY = Math.max(pad, window.innerHeight - menuHeight - pad)
+    setContextMenu({
+      playerId,
+      x: Math.min(Math.max(pad, clientX), maxX),
+      y: Math.min(Math.max(pad, clientY), maxY)
+    })
+  }
+
+  useEffect(() => () => clearLongPress(), [])
 
   useEffect(() => {
     if (!confirmKickId) return
@@ -2276,13 +2300,70 @@ function SeatGrid({
   }, [confirmKickId])
 
   useEffect(() => {
-    if (!confirmHostId) return
-    const timer = window.setTimeout(() => setConfirmHostId(null), 3500)
-    return () => window.clearTimeout(timer)
-  }, [confirmHostId])
+    if (!contextMenu) return
+    if (!canKick || !onTransferHost || !menuPlayer) {
+      setContextMenu(null)
+      return
+    }
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setContextMenu(null)
+    }
+    const handleDismiss = () => setContextMenu(null)
+    window.addEventListener('keydown', handleKey)
+    window.addEventListener('scroll', handleDismiss, true)
+    window.addEventListener('resize', handleDismiss)
+    return () => {
+      window.removeEventListener('keydown', handleKey)
+      window.removeEventListener('scroll', handleDismiss, true)
+      window.removeEventListener('resize', handleDismiss)
+    }
+  }, [contextMenu, canKick, onTransferHost, menuPlayer])
+
+  const contextMenuOverlay = contextMenu && canKick && onTransferHost && menuPlayer ? (
+    <>
+      <div
+        className="seat-context-backdrop"
+        onClick={() => setContextMenu(null)}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          setContextMenu(null)
+        }}
+        aria-hidden="true"
+      />
+      <div
+        className="seat-context-menu"
+        style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+        role="menu"
+        aria-label={menuPlayer.displayName}
+      >
+        <div className="seat-context-header">
+          <span className="round-hand-seat">{menuPlayer.seatCode}</span>
+          <strong>{menuPlayer.displayName}</strong>
+        </div>
+        <button
+          type="button"
+          className="seat-context-item"
+          role="menuitem"
+          disabled={!menuPlayer.online}
+          onClick={() => {
+            if (!menuPlayer.online) return
+            onTransferHost(menuPlayer.playerId)
+            setContextMenu(null)
+          }}
+        >
+          <CrownIcon />
+          <span>
+            {text.room.transferHostMenuAction}
+            {!menuPlayer.online && <small className="seat-context-sub">{text.room.transferHostOfflineTitle}</small>}
+          </span>
+        </button>
+      </div>
+    </>
+  ) : null
 
   return (
-    <div className="seat-grid">
+    <>
+      <div className="seat-grid">
       {room.players.map((player) => {
         const isTvSeat = Boolean(player.spectatorOnly)
         const isCurrentTurn = !isTvSeat && activePlayerId === player.playerId
@@ -2297,7 +2378,6 @@ function SeatGrid({
         const isTopLeader = Boolean(!isTvSeat && !isLastLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === player.playerId)
         const activeChatBubble = seatChatBubbles?.[player.playerId]
         const isConfirmingKick = confirmKickId === player.playerId
-        const isConfirmingHost = confirmHostId === player.playerId
         const statusLabel = isTvSeat
           ? (player.isHost ? text.room.tvHostStatus : text.room.tvSeatBadge)
           : isAfk
@@ -2316,7 +2396,29 @@ function SeatGrid({
         return (
           <div className="seat-card-wrap" key={player.playerId}>
             <article
-              className={`seat-card ${player.isHost ? 'host' : ''} ${isTvSeat ? 'tv-spectator' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''} ${isTopLeader ? 'top-leader' : ''} ${isLastLoser ? 'last-loser' : ''}`}
+              className={`seat-card ${player.isHost ? 'host' : ''} ${canTransferTarget ? 'host-manageable' : ''} ${isTvSeat ? 'tv-spectator' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''} ${isTopLeader ? 'top-leader' : ''} ${isLastLoser ? 'last-loser' : ''}`}
+              title={canTransferTarget ? text.room.transferHostContextHint : undefined}
+              onContextMenu={canTransferTarget ? (event) => {
+                event.preventDefault()
+                clearLongPress()
+                setConfirmKickId(null)
+                openContextMenu(player.playerId, event.clientX, event.clientY)
+              } : undefined}
+              onTouchStart={canTransferTarget ? (event) => {
+                if (event.touches.length !== 1) return
+                const targetEl = event.target as HTMLElement | null
+                if (targetEl?.closest('button')) return
+                const { clientX, clientY } = event.touches[0]
+                clearLongPress()
+                longPressTimerRef.current = window.setTimeout(() => {
+                  longPressTimerRef.current = null
+                  setConfirmKickId(null)
+                  openContextMenu(player.playerId, clientX, clientY)
+                }, 480)
+              } : undefined}
+              onTouchEnd={canTransferTarget ? clearLongPress : undefined}
+              onTouchMove={canTransferTarget ? clearLongPress : undefined}
+              onTouchCancel={canTransferTarget ? clearLongPress : undefined}
             >
               <div className="seat-number">{player.seatCode}</div>
               <div className="seat-info">
@@ -2351,7 +2453,7 @@ function SeatGrid({
                   )}
                   <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
                 </span>
-                {((!isSelf && Boolean(onToggleMuteSoundboard)) || canKickTarget || canTransferTarget) && (
+                {((!isSelf && Boolean(onToggleMuteSoundboard)) || canKickTarget) && (
                   <span className="seat-meta-actions">
                     {!isSelf && onToggleMuteSoundboard && (
                       <button
@@ -2365,32 +2467,12 @@ function SeatGrid({
                         <SpeakerIcon muted={isSoundMutedByMe} />
                       </button>
                     )}
-                    {canTransferTarget && (
-                      <button
-                        type="button"
-                        className={`seat-host-btn ${isConfirmingHost ? 'confirm' : ''}`}
-                        disabled={!player.online}
-                        title={player.online ? text.room.transferHostTitle(player.displayName) : text.room.transferHostOfflineTitle}
-                        onClick={() => {
-                          setConfirmKickId(null)
-                          if (isConfirmingHost) {
-                            setConfirmHostId(null)
-                            onTransferHost?.(player.playerId)
-                          } else {
-                            setConfirmHostId(player.playerId)
-                          }
-                        }}
-                      >
-                        {isConfirmingHost ? text.room.transferHostConfirmButton : text.room.transferHostButton}
-                      </button>
-                    )}
                     {canKickTarget && (
                       <button
                         type="button"
                         className={`seat-kick-btn ${isConfirmingKick ? 'confirm' : ''}`}
                         title={text.room.kickPlayerTitle(player.displayName)}
                         onClick={() => {
-                          setConfirmHostId(null)
                           if (isConfirmingKick) {
                             setConfirmKickId(null)
                             onKickPlayer?.(player.playerId)
@@ -2419,7 +2501,9 @@ function SeatGrid({
           </div>
         )
       })}
-    </div>
+      </div>
+      {contextMenuOverlay && (typeof document !== 'undefined' ? createPortal(contextMenuOverlay, document.body) : contextMenuOverlay)}
+    </>
   )
 }
 
@@ -2517,7 +2601,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
   const isPlayerTurn = Boolean(!isTvSpectator && isTurn && selfPlayer?.roundStatus === 'active' && !inBombWindow && !inInheritance)
   const isSpectatingWinner = Boolean(
     !isTvSpectator
-    && (selfPlayer?.roundStatus === 'finished' || selfPlayer?.roundStatus === 'autoWinner')
+    && (selfPlayer?.roundStatus === 'finished' || selfPlayer?.roundStatus === 'autoWinner' || selfPlayer?.roundStatus === 'waiting')
     && privateState.spectatorHands
   )
   const spectatorTargets = useMemo(() => {
@@ -2869,6 +2953,9 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                 {!isSpectatingWinner && effectiveHandMode !== 'hidden' && <span className="hand-hint">{text.room.dragReorderHint}</span>}
                 {(() => {
                   const me = selfPlayer
+                  if (me?.roundStatus === 'waiting') {
+                    return <span className="round-count-pill">{text.room.waitingSpectatorBadge}</span>
+                  }
                   if (me?.roundStatus !== 'finished' && me?.roundStatus !== 'autoWinner') return null
                   const winners = [...(room.round?.autoWinnerIds ?? []), ...(room.round?.finishedOrder ?? [])]
                   const place = winners.indexOf(privateState.playerId) + 1
@@ -3291,7 +3378,18 @@ function LoserBadgeIcon() {
 }
 
 function Leaderboard({ rows }: { rows: LeaderboardEntry[] }) {
-  return <div className="leaderboard">{rows.map((row, index) => <div className="leaderboard-row" key={row.playerId}><b>{index === 0 && row.wins > 0 ? <CrownIcon /> : null}#{index + 1}</b><span>{row.displayName}</span><span>{text.leaderboard.wins(row.wins)}</span><strong>{text.leaderboard.losses(row.losses)}</strong></div>)}</div>
+  return (
+    <div className="leaderboard">
+      {rows.map((row, index) => (
+        <div className="leaderboard-row" key={row.playerId}>
+          <b>{index === 0 && (row.points ?? 0) > 0 ? <CrownIcon /> : null}#{index + 1}</b>
+          <span>{row.displayName}</span>
+          <strong className="leaderboard-points">{text.leaderboard.points(row.points ?? 0)}</strong>
+          <span className="leaderboard-record">{text.leaderboard.record(row.wins, row.losses)}</span>
+        </div>
+      ))}
+    </div>
+  )
 }
 
 function ChatBubbleIcon() {
