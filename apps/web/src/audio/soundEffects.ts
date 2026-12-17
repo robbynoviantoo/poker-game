@@ -984,9 +984,33 @@ export function playWarisanWinSound(wonBySubmission = true, isSelfWinner = false
   playTone('sine', 1760.0, 1760.0, 0.36, isSelfWinner ? 0.05 : 0.035, 0.36)         // A6 sparkle
 }
 
+/** Crisp, subtle wooden-glass pop chime when a live chat message arrives. */
+export function playChatMessageSound(isSelf = false): void {
+  if (muted || volumePercent <= 0) return
+  if (isSelf) {
+    playTone('triangle', 520, 680, 0.065, 0.045, 0)
+    return
+  }
+  playTone('triangle', 587.33, 783.99, 0.08, 0.06, 0)
+  playTone('sine', 987.77, 987.77, 0.11, 0.045, 0.055)
+}
+
+const MAX_SOUNDBOARD_PLAYBACK_SECONDS = 10
 const decodedClipCache = new Map<string, AudioBuffer>()
+let activeSoundboardStop: (() => void) | null = null
+let soundboardPlaySeq = 0
+
+export function stopActiveSoundboardClip(): void {
+  if (activeSoundboardStop) {
+    const stop = activeSoundboardStop
+    activeSoundboardStop = null
+    stop()
+  }
+}
 
 export async function playSoundboardClip(clipId: string, audioUrl?: string, fallbackVolumePercent = 100): Promise<void> {
+  const playSeq = ++soundboardPlaySeq
+  stopActiveSoundboardClip()
   if (muted || volumePercent <= 0) return
   const clipPercent = getClipVolume(clipId, fallbackVolumePercent)
   const clipScale = perceptualClipGain(clipPercent)
@@ -999,11 +1023,15 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
     let buffer = decodedClipCache.get(audioUrl)
     if (!buffer) {
       const response = await fetch(audioUrl)
-      if (!response.ok) return
+      if (!response.ok || playSeq !== soundboardPlaySeq) return
       const raw = await response.arrayBuffer()
+      if (playSeq !== soundboardPlaySeq) return
       buffer = await ctx.decodeAudioData(raw.slice(0))
       decodedClipCache.set(audioUrl, buffer)
     }
+    if (playSeq !== soundboardPlaySeq) return
+    stopActiveSoundboardClip()
+
     const source = ctx.createBufferSource()
     source.buffer = buffer
     const clipGain = ctx.createGain()
@@ -1014,17 +1042,38 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
       activeClipGains.set(clipId, activeSet)
     }
     activeSet.add(clipGain)
-    source.onended = () => {
+
+    let cleanedUp = false
+    const cleanup = () => {
+      if (cleanedUp) return
+      cleanedUp = true
       activeClipGains.get(clipId)?.delete(clipGain)
+      try { source.stop() } catch { /* already ended */ }
+      try { source.disconnect() } catch { /* ignore */ }
+      try { clipGain.disconnect() } catch { /* ignore */ }
+      if (activeSoundboardStop === cleanup) activeSoundboardStop = null
     }
+    activeSoundboardStop = cleanup
+    source.onended = cleanup
     source.connect(clipGain)
     clipGain.connect(getMediaOutputNode(ctx))
-    source.start(0, 0, Math.min(5, buffer.duration))
+    source.start(0, 0, Math.min(MAX_SOUNDBOARD_PLAYBACK_SECONDS, buffer.duration))
   } catch {
+    if (playSeq !== soundboardPlaySeq) return
+    stopActiveSoundboardClip()
     const audio = new Audio(audioUrl)
     audio.volume = Math.min(1, currentMediaGainValue() * clipScale)
-    void audio.play().catch(() => {})
-    window.setTimeout(() => audio.pause(), 5000)
+    let timerId: number | null = null
+    const cleanup = () => {
+      if (timerId !== null) window.clearTimeout(timerId)
+      audio.pause()
+      audio.currentTime = 0
+      if (activeSoundboardStop === cleanup) activeSoundboardStop = null
+    }
+    activeSoundboardStop = cleanup
+    audio.onended = cleanup
+    void audio.play().catch(cleanup)
+    timerId = window.setTimeout(cleanup, MAX_SOUNDBOARD_PLAYBACK_SECONDS * 1000)
   }
 }
 
@@ -1066,7 +1115,7 @@ export function playAudioSlice(
     return () => {}
   }
   const offset = Math.max(0, Math.min(buffer.duration, startSeconds))
-  const duration = Math.max(0.05, Math.min(5, endSeconds - offset))
+  const duration = Math.max(0.05, Math.min(MAX_SOUNDBOARD_PLAYBACK_SECONDS, endSeconds - offset))
   const source = ctx.createBufferSource()
   source.buffer = buffer
   const clipGain = ctx.createGain()
@@ -1125,7 +1174,7 @@ export function encodeTrimmedWav(
   const sourceRate = buffer.sampleRate
   const startFrame = Math.max(0, Math.floor(startSeconds * sourceRate))
   const rawEndFrame = Math.min(buffer.length, Math.floor(endSeconds * sourceRate))
-  const maxFrames = Math.floor(5 * sourceRate)
+  const maxFrames = Math.floor(MAX_SOUNDBOARD_PLAYBACK_SECONDS * sourceRate)
   const frameCount = Math.max(1, Math.min(maxFrames, rawEndFrame - startFrame))
 
   const step = sourceRate > 48000 ? 2 : 1

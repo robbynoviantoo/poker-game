@@ -8,6 +8,7 @@ const connections = new Map<string, Connection>()
 const activeSockets = new Set<{ send(message: string): unknown }>()
 const soundboard = new SoundboardStore()
 const rooms = new RoomManager({
+  purgeOrphanedOnStart: true,
   onRoomsClosed(closedCodes) {
     const closedSet = new Set(closedCodes)
     for (const [socketId, conn] of connections.entries()) {
@@ -167,6 +168,9 @@ const app = new Elysia()
         if (!connection?.playerId || !connection.joinCode) throw new Error('Join or create a room first')
         const activeRoom = rooms.get(connection.joinCode)
         activeRoom.handle(connection.playerId, message)
+        if (message.type === 'updateRoomSettings' || message.type === 'startRound' || message.type === 'restartRound' || message.type === 'renameRoom') {
+          broadcastRoomList()
+        }
         if (message.type === 'leaveRoom') {
           connections.set(ws.id, { playerId: '', joinCode: '' })
           if (!activeRoom.isClosed()) broadcastRoomList()

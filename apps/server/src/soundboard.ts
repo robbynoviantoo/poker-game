@@ -2,8 +2,8 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Database } from 'bun:sqlite'
 
-export const MAX_SOUNDBOARD_DURATION_SECONDS = 5
-export const MAX_SOUNDBOARD_BYTES = 1024 * 1024 // 1 MB per 5s clip
+export const MAX_SOUNDBOARD_DURATION_SECONDS = 10
+export const MAX_SOUNDBOARD_BYTES = 2 * 1024 * 1024 // 2 MB per 10s clip
 export const MAX_SOUNDBOARD_CLIPS = 30
 
 export interface SoundboardClipMeta {
@@ -73,7 +73,7 @@ export class SoundboardStore {
       throw new Error(`Durasi audio maksimal ${MAX_SOUNDBOARD_DURATION_SECONDS} detik`)
     }
     if (input.data.byteLength === 0 || input.data.byteLength > MAX_SOUNDBOARD_BYTES) {
-      throw new Error('Ukuran audio maksimal 1 MB')
+      throw new Error('Ukuran audio maksimal 2 MB')
     }
     const existingCount = (this.database.query('SELECT COUNT(*) AS total FROM soundboard_clips').get() as { total: number }).total
     if (existingCount >= MAX_SOUNDBOARD_CLIPS) {

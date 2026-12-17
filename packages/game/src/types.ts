@@ -54,11 +54,26 @@ export interface InheritanceResult {
   contenders: InheritanceContenderSummary[]
 }
 
+export interface RoomChatMessage {
+  id: string
+  playerId: string
+  displayName: string
+  text: string
+  sentAt: number
+  spectatorOnly?: boolean
+  roundNumber?: number | null
+}
+
 export interface RoomSettings {
   deckCount: number
   seatCount: number
   idleTimeoutSeconds: number
   loseOnLastCardTwo: boolean
+}
+
+export interface RoomSettingsPatch {
+  deckCount: number
+  idleTimeoutSeconds: number
 }
 
 export interface RoomListItem {
@@ -115,7 +130,10 @@ export interface PublicRoomState {
   displayName: string
   status: 'lobby' | 'inRound' | 'betweenRounds' | 'closed'
   settings: RoomSettings
+  pendingSettings?: RoomSettingsPatch | null
   hostPlayerId: string
+  topLeaderPlayerId?: string | null
+  lastLoserPlayerId?: string | null
   players: PlayerSnapshot[]
   round: RoundSnapshot | null
 }

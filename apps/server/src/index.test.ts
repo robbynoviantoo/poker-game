@@ -98,15 +98,14 @@ test('holds single 2 in 10s bombWindow identically with or without bombs, auto-c
   // First player without bomb cannot claimBomb
   expect(() => room.claimBomb(firstId)).toThrow('Not eligible to bomb')
 
-  // secondPlayer claims bomb -> gets 10s turn in playing phase to throw bomb
+  // secondPlayer claims bomb -> bombWindow & original countdown continue silently without leaking activePlayerId to opponents
+  const originalDeadline = afterChallengedTwo.bombWindowDeadline
   room.claimBomb(secondId)
-  const afterClaim = (room as any).toPrivate(secondId).public.round
-  expect(afterClaim.phase).toBe('playing')
-  expect(afterClaim.activePlayerId).toBe(secondId)
-  expect(afterClaim.bombWindowDeadline).toBeNull()
-  const bombTimeLeft = afterClaim.turnDeadline - Date.now()
-  expect(bombTimeLeft).toBeGreaterThan(8000)
-  expect(bombTimeLeft).toBeLessThanOrEqual(10500)
+  const afterClaim = (room as any).toPrivate(firstId).public.round
+  expect(afterClaim.phase).toBe('bombWindow')
+  expect(afterClaim.activePlayerId).toBeNull()
+  expect(afterClaim.bombWindowDeadline).toBe(originalDeadline)
+  expect(afterClaim.turnDeadline).toBeNull()
 
   // secondPlayer bombs firstPlayer -> round immediately ends, firstPlayer loses
   room.play(secondId, ['b-7s', 'b-7h', 'b-7d', 'b-7c'])
@@ -148,15 +147,15 @@ test('host can restartRound mid-game so newly joined players join immediately', 
   expect(restartedState.public.players.find((p: { playerId: string }) => p.playerId === guest2.playerId).roundStatus).toBe('active')
 })
 
-test('SoundboardStore enforces 5s limit and manages clips', () => {
+test('SoundboardStore enforces 10s limit and manages clips', () => {
   const store = new SoundboardStore(':memory:')
   const bytes = new Uint8Array([1, 2, 3, 4])
 
-  expect(() => store.add({ name: 'Too Long', mimeType: 'audio/mpeg', durationSeconds: 5.1, data: bytes })).toThrow('Durasi audio maksimal 5 detik')
+  expect(() => store.add({ name: 'Too Long', mimeType: 'audio/mpeg', durationSeconds: 10.1, data: bytes })).toThrow('Durasi audio maksimal 10 detik')
   expect(() => store.add({ name: 'Wrong Type', mimeType: 'image/png', durationSeconds: 2, data: bytes })).toThrow('File harus berupa audio')
 
-  const saved = store.add({ name: 'Ketawa', mimeType: 'audio/mpeg', durationSeconds: 2.35, volumePercent: 80, data: bytes })
-  expect(saved.durationSeconds).toBe(2.35)
+  const saved = store.add({ name: 'Ketawa Panjang', mimeType: 'audio/mpeg', durationSeconds: 9.85, volumePercent: 80, data: bytes })
+  expect(saved.durationSeconds).toBe(9.85)
   expect(saved.volumePercent).toBe(80)
   expect(store.list()).toHaveLength(1)
   expect(store.updateVolume(saved.id, 135)?.volumePercent).toBe(135)
@@ -319,7 +318,7 @@ test('shuffles seating order and reassigns seat codes on subsequent round shuffl
   expect(round2Private.seatCode).toBe(round2Players.find((p) => p.playerId === host.playerId)?.seatCode)
 })
 
-test('10s inheritance lets remaining players submit higher cards, highest wins lead, others get cards back', () => {
+test('10s inheritance lets remaining players submit higher cards, winner plays onto table and turn continues to next responder', () => {
   const manager = new RoomManager()
   const { room, player: host } = manager.createRoom('Player A', {
     deckCount: 1,
@@ -358,9 +357,11 @@ test('10s inheritance lets remaining players submit higher cards, highest wins l
   room.play(playerB.playerId, ['b-Kd'])
   const afterAllResolved = (room as any).toPrivate(playerB.playerId).public.round
   expect(afterAllResolved.phase).toBe('playing')
-  expect(afterAllResolved.activePlayerId).toBe(playerB.playerId)
-  expect(afterAllResolved.turnMode).toBe('lead')
-  expect(afterAllResolved.lastPlay).toBeNull()
+  expect(afterAllResolved.leadPlayerId).toBe(playerB.playerId)
+  expect(afterAllResolved.activePlayerId).toBe(playerC.playerId)
+  expect(afterAllResolved.turnMode).toBe('respond')
+  expect(afterAllResolved.lastPlay?.playerId).toBe(playerB.playerId)
+  expect(afterAllResolved.lastPlay?.cards[0].id).toBe('b-Kd')
   expect(afterAllResolved.playHistory[afterAllResolved.playHistory.length - 1].inheritanceWin).toBe(true)
   expect(afterAllResolved.lastInheritanceResult).toMatchObject({
     fromPlayerId: host.playerId,
@@ -377,6 +378,13 @@ test('10s inheritance lets remaining players submit higher cards, highest wins l
   const cHandIds = (room as any).toPrivate(playerC.playerId).hand.map((c: { id: string }) => c.id)
   expect(bHandIds).toEqual(['b-6c'])
   expect(cHandIds).toEqual(['c-Js', 'c-5h'])
+
+  // Only after the next player (C) passes does turn return to B in lead mode
+  room.pass(playerC.playerId)
+  const afterCPass = (room as any).toPrivate(playerB.playerId).public.round
+  expect(afterCPass.activePlayerId).toBe(playerB.playerId)
+  expect(afterCPass.turnMode).toBe('lead')
+  expect(afterCPass.lastPlay).toBeNull()
 })
 
 test('closeRoom notifies all players with roomClosed without tearing down sockets', () => {
@@ -867,4 +875,270 @@ test('auto-closes idle rooms after inactiveRoomTtlMs even with open sockets whil
     .find((msg) => msg.type === 'roomClosed')
   expect(closedPayload?.payload?.reason).toBe('inactive')
   expect(closedPayload?.payload?.joinCode).toBe(idleRoom.joinCode)
+})
+
+test('tracks topLeaderPlayerId and rotates lastLoserPlayerId to whoever lost the latest round', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('guest-1', 'Guest 1')
+  const guest2 = room.addPlayer('guest-2', 'Guest 2')
+
+  // Before any round finishes: neither topLeader nor lastLoser is set
+  const initialPublic = (room as any).toPrivate(host.playerId).public
+  expect(initialPublic.topLeaderPlayerId).toBeNull()
+  expect(initialPublic.lastLoserPlayerId).toBeNull()
+
+  // Round 1: Host wins (#1), Guest 2 finishes (#2), Guest 1 loses
+  room.startRound(host.playerId)
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [{ id: 'g2-7s', deckIndex: 0, rank: '7', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest1.playerId).hand = [
+    { id: 'g1-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true },
+    { id: 'g1-9h', deckIndex: 0, rank: '9', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  room.play(host.playerId, ['h-4s'])
+  room.play(guest2.playerId, ['g2-7s'])
+  room.pass(guest1.playerId)
+
+  const afterRound1 = (room as any).toPrivate(host.playerId).public
+  expect(afterRound1.status).toBe('betweenRounds')
+  expect(afterRound1.topLeaderPlayerId).toBe(host.playerId)
+  expect(afterRound1.lastLoserPlayerId).toBe(guest1.playerId)
+
+  // Round 2 starts (started by loser guest1): statuses stay visible during Round 2
+  room.startRound(guest1.playerId)
+  const duringRound2 = (room as any).toPrivate(host.playerId).public
+  expect(duringRound2.topLeaderPlayerId).toBe(host.playerId)
+  expect(duringRound2.lastLoserPlayerId).toBe(guest1.playerId)
+
+  // Round 2 ends: Host wins (#1 again -> 2 wins), Guest 1 finishes (#2), Guest 2 loses!
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h2-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest1.playerId).hand = [{ id: 'g1-8s', deckIndex: 0, rank: '8', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [
+    { id: 'g2-6c', deckIndex: 0, rank: '6', suit: 'clubs', playable: true },
+    { id: 'g2-10h', deckIndex: 0, rank: '10', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  room.play(host.playerId, ['h2-4s'])
+  room.play(guest1.playerId, ['g1-8s'])
+  room.pass(guest2.playerId)
+
+  const afterRound2 = (room as any).toPrivate(host.playerId).public
+  expect(afterRound2.status).toBe('betweenRounds')
+  expect(afterRound2.topLeaderPlayerId).toBe(host.playerId)
+  expect(afterRound2.lastLoserPlayerId).toBe(guest2.playerId)
+  ;(room as any).clearTimers()
+})
+
+test('live chat broadcasts public messages, isolates spectator chat mid-round to prevent spoilers, and reveals history on round end', () => {
+  let clock = 5_000_000
+  const manager = new RoomManager({ sweepIntervalMs: 0, now: () => clock })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('guest-1', 'Guest 1')
+  const guest2 = room.addPlayer('guest-2', 'Guest 2')
+
+  const hostMsgs: string[] = []
+  const g1Msgs: string[] = []
+  const g2Msgs: string[] = []
+  const hostSocket = { send(m: string) { hostMsgs.push(m) }, close() {} }
+  const g1Socket = { send(m: string) { g1Msgs.push(m) }, close() {} }
+  const g2Socket = { send(m: string) { g2Msgs.push(m) }, close() {} }
+  room.attach(host.playerId, host.reconnectToken, hostSocket)
+  room.attach(guest1.playerId, guest1.reconnectToken, g1Socket)
+  room.attach(guest2.playerId, guest2.reconnectToken, g2Socket)
+
+  // Lobby public chat reaches everyone and enforces anti-spam cooldown
+  room.handle(host.playerId, { type: 'sendChat', payload: { text: 'Halo semua!' } })
+  expect(() => room.handle(host.playerId, { type: 'sendChat', payload: { text: 'Spam cepat' } })).toThrow()
+
+  expect(g1Msgs.some((raw) => {
+    const parsed = JSON.parse(raw)
+    return parsed.type === 'roomChat' && parsed.payload.text === 'Halo semua!' && !parsed.payload.spectatorOnly
+  })).toBe(true)
+
+  // Start round and have Host finish #1 (entering spectator mode while Guest 1 & Guest 2 are still active)
+  room.startRound(host.playerId)
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-4c', deckIndex: 0, rank: '4', suit: 'clubs', playable: true }]
+  ;(room as any).players.get(guest1.playerId).hand = [{ id: 'g1-7d', deckIndex: 0, rank: '7', suit: 'diamonds', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [
+    { id: 'g2-9s', deckIndex: 0, rank: '9', suit: 'spades', playable: true },
+    { id: 'g2-Kh', deckIndex: 0, rank: 'K', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(host.playerId, ['h-4c'])
+
+  // Spectator Host sends a potential spoiler message -> active Guest 1 & Guest 2 must NOT receive it mid-round!
+  clock += 1000
+  hostMsgs.length = 0
+  g1Msgs.length = 0
+  g2Msgs.length = 0
+  room.handle(host.playerId, { type: 'sendChat', payload: { text: 'Wah Guest 2 pegang King!' } })
+
+  expect(hostMsgs.some((raw) => {
+    const parsed = JSON.parse(raw)
+    return parsed.type === 'roomChat' && parsed.payload.spectatorOnly === true
+  })).toBe(true)
+  expect(g1Msgs.some((raw) => JSON.parse(raw).type === 'roomChat')).toBe(false)
+  expect(g2Msgs.some((raw) => JSON.parse(raw).type === 'roomChat')).toBe(false)
+
+  // Active player Guest 1 chats -> everyone (including spectator Host and active Guest 2) receives it
+  clock += 1000
+  room.handle(guest1.playerId, { type: 'sendChat', payload: { text: 'Gass!' } })
+  expect(hostMsgs.some((raw) => {
+    const parsed = JSON.parse(raw)
+    return parsed.type === 'roomChat' && parsed.payload.text === 'Gass!' && !parsed.payload.spectatorOnly
+  })).toBe(true)
+  expect(g2Msgs.some((raw) => {
+    const parsed = JSON.parse(raw)
+    return parsed.type === 'roomChat' && parsed.payload.text === 'Gass!'
+  })).toBe(true)
+
+  // Round finishes -> full roomChatHistory (including spectator chat) is synced to everyone in betweenRounds
+  room.play(guest1.playerId, ['g1-7d'])
+  room.pass(guest2.playerId)
+
+  const g2FinalHistory = g2Msgs
+    .map((raw) => JSON.parse(raw))
+    .filter((msg) => msg.type === 'roomChatHistory')
+    .pop()
+  expect(g2FinalHistory?.payload?.some((m: { text: string }) => m.text === 'Wah Guest 2 pegang King!')).toBe(true)
+  ;(room as any).clearTimers()
+})
+
+test('deletes room_players and round_results from SQLite database immediately when room closes or expires', () => {
+  let clock = 8_000_000
+  const manager = new RoomManager({
+    dbPath: ':memory:',
+    emptyRoomTtlMs: 60_000,
+    inactiveRoomTtlMs: 600_000,
+    sweepIntervalMs: 0,
+    now: () => clock
+  })
+
+  // 1. Host closes room after a completed round -> SQLite rows deleted
+  const { room: r1, player: h1 } = manager.createRoom('Host1', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const g1 = r1.addPlayer('g1', 'Guest1')
+  r1.startRound(h1.playerId)
+  ;(r1 as any).players.get(h1.playerId).hand = [{ id: 'h1-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(r1 as any).players.get(g1.playerId).hand = [{ id: 'g1-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true }]
+  ;(r1 as any).round.activePlayerId = h1.playerId
+  ;(r1 as any).round.lastPlay = null
+  ;(r1 as any).round.turnMode = 'lead'
+  r1.play(h1.playerId, ['h1-4s'])
+  expect(r1.getLeaderboard()).toHaveLength(2)
+
+  r1.handle(h1.playerId, { type: 'closeRoom' })
+  expect(r1.getLeaderboard()).toHaveLength(0)
+
+  // 2. Last player leaves room -> SQLite rows deleted
+  const { room: r2, player: h2 } = manager.createRoom('Host2', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  expect(r2.getLeaderboard()).toHaveLength(1)
+  r2.handle(h2.playerId, { type: 'leaveRoom' })
+  expect(r2.getLeaderboard()).toHaveLength(0)
+
+  // 3. Inactive room auto-closes -> SQLite rows deleted
+  const { room: r3 } = manager.createRoom('Host3', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  expect(r3.getLeaderboard()).toHaveLength(1)
+  clock += 600_000
+  manager.pruneInactiveRooms()
+  expect(r3.isClosed()).toBe(true)
+  expect(r3.getLeaderboard()).toHaveLength(0)
+})
+
+test('host can updateRoomSettings for next game without disturbing active round or reload immediately', () => {
+  const manager = new RoomManager({ dbPath: ':memory:', sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('guest-1', 'Guest 1')
+
+  // Non-host cannot modify room settings
+  expect(() =>
+    room.handle(guest.playerId, {
+      type: 'updateRoomSettings',
+      payload: { deckCount: 2, idleTimeoutSeconds: 20, applyNow: false }
+    })
+  ).toThrow('Host permission required')
+
+  // Start Round 1 (1 deck, 10s)
+  room.startRound(host.playerId)
+  const round1TotalCards =
+    (room as any).players.get(host.playerId).hand.length + (room as any).players.get(guest.playerId).hand.length
+
+  // Queue settings for NEXT game while Round 1 is running -> active round keeps 1 deck & 10s
+  room.handle(host.playerId, {
+    type: 'updateRoomSettings',
+    payload: { deckCount: 2, idleTimeoutSeconds: 20, applyNow: false }
+  })
+  const midRoundPublic = (room as any).toPrivate(host.playerId).public
+  expect(midRoundPublic.settings.deckCount).toBe(1)
+  expect(midRoundPublic.settings.idleTimeoutSeconds).toBe(10)
+  expect(midRoundPublic.pendingSettings).toEqual({ deckCount: 2, idleTimeoutSeconds: 20 })
+
+  // Finish Round 1 -> pendingSettings promotes automatically to active settings for Round 2
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest.playerId).hand = [{ id: 'g-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true }]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(host.playerId, ['h-4s'])
+
+  const betweenPublic = (room as any).toPrivate(host.playerId).public
+  expect(betweenPublic.status).toBe('betweenRounds')
+  expect(betweenPublic.settings.deckCount).toBe(2)
+  expect(betweenPublic.settings.idleTimeoutSeconds).toBe(20)
+  expect(betweenPublic.pendingSettings).toBeNull()
+
+  // Reload NOW (applyNow: true) with 3 decks & 15s -> starts new round immediately with 3 decks
+  room.handle(host.playerId, {
+    type: 'updateRoomSettings',
+    payload: { deckCount: 3, idleTimeoutSeconds: 15, applyNow: true }
+  })
+  const reloadedPublic = (room as any).toPrivate(host.playerId).public
+  const reloadedTotalCards =
+    (room as any).players.get(host.playerId).hand.length + (room as any).players.get(guest.playerId).hand.length
+  expect(reloadedPublic.status).toBe('inRound')
+  expect(reloadedPublic.round.roundNumber).toBe(2)
+  expect(reloadedPublic.settings.deckCount).toBe(3)
+  expect(reloadedPublic.settings.idleTimeoutSeconds).toBe(15)
+  expect(reloadedPublic.pendingSettings).toBeNull()
+  expect(reloadedTotalCards).toBeGreaterThan(round1TotalCards * 2)
+  ;(room as any).clearTimers()
 })

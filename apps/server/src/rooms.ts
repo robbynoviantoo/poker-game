@@ -13,16 +13,21 @@ import {
   type Combination,
   type InheritanceResult,
   type PlayRecord,
+  type RoomChatMessage,
   type RoomListItem,
   type PlayerSnapshot,
   type PrivateRoomState,
   type PublicRoomState,
   type RoomSettings,
+  type RoomSettingsPatch,
   type RoundSnapshot
 } from '@pokeran/game'
 import { LeaderboardStore } from './leaderboard.ts'
 
 const BOMB_WINDOW_DURATION_MS = 10000
+const MAX_CHAT_HISTORY = 50
+const MAX_CHAT_LENGTH = 160
+const CHAT_COOLDOWN_MS = 500
 
 type RoomSocket = {
   send(message: string): unknown
@@ -78,7 +83,12 @@ export class Room {
   private round: InternalRound | null = null
   private status: PublicRoomState['status'] = 'lobby'
   private roundNumber = 0
-  private readonly settings: RoomSettings
+  private settings: RoomSettings
+  private pendingSettings: RoomSettingsPatch | null = null
+  private topLeaderPlayerId: string | null = null
+  private lastLoserPlayerId: string | null = null
+  private readonly chatHistory: RoomChatMessage[] = []
+  private readonly lastChatSentAt = new Map<string, number>()
   private lastActivityAt: number
   private allOfflineSince: number | null = null
 
@@ -97,6 +107,25 @@ export class Room {
     this.displayName = displayName
     this.settings = settings
     this.lastActivityAt = this.now()
+  }
+
+  private applyPendingSettings(): void {
+    if (!this.pendingSettings) return
+    this.settings = {
+      ...this.settings,
+      deckCount: this.pendingSettings.deckCount,
+      idleTimeoutSeconds: this.pendingSettings.idleTimeoutSeconds
+    }
+    this.pendingSettings = null
+  }
+
+  private refreshHallOfFame(): void {
+    if (this.lastLoserPlayerId && !this.players.has(this.lastLoserPlayerId)) {
+      this.lastLoserPlayerId = null
+    }
+    const entries = this.leaderboard.get(this.id)
+    const topActive = entries.find((entry) => this.players.has(entry.playerId))
+    this.topLeaderPlayerId = topActive && topActive.wins > 0 ? topActive.playerId : null
   }
 
   private touchActivity(): void {
@@ -133,14 +162,22 @@ export class Room {
     return false
   }
 
+  private purgeRoomData(): void {
+    this.chatHistory.length = 0
+    this.lastChatSentAt.clear()
+    this.leaderboard.deleteRoom(this.id)
+  }
+
   closeForInactivity(): void {
     if (this.isClosed()) return
     this.status = 'closed'
     this.allOfflineSince = null
     this.clearTimers()
+    const finalLeaderboard = this.getLeaderboard()
+    this.purgeRoomData()
     this.broadcastEvent({
       type: 'roomClosed',
-      payload: { joinCode: this.joinCode, reason: 'inactive', leaderboard: this.getLeaderboard() }
+      payload: { joinCode: this.joinCode, reason: 'inactive', leaderboard: finalLeaderboard }
     })
     for (const player of this.players.values()) {
       player.online = false
@@ -220,6 +257,7 @@ export class Room {
     if (this.status === 'betweenRounds') {
       this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() })
     }
+    this.sendTo(playerId, { type: 'roomChatHistory', payload: this.getVisibleChatHistory(player) })
     this.broadcast()
   }
 
@@ -268,6 +306,13 @@ export class Room {
     if (player.displayName === nextName) return
     player.displayName = nextName
     this.leaderboard.renamePlayer(this.id, playerId, nextName)
+    for (const msg of this.chatHistory) {
+      if (msg.playerId === playerId) msg.displayName = nextName
+    }
+    this.refreshHallOfFame()
+    for (const viewer of this.players.values()) {
+      this.sendTo(viewer.playerId, { type: 'roomChatHistory', payload: this.getVisibleChatHistory(viewer) })
+    }
     this.broadcast({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
   }
 
@@ -296,6 +341,7 @@ export class Room {
       this.status = 'closed'
       this.allOfflineSince = null
       this.clearTimers()
+      this.purgeRoomData()
       return
     }
     this.removePlayer(target)
@@ -328,6 +374,7 @@ export class Room {
 
     target.socket = undefined
     this.players.delete(targetPlayerId)
+    this.lastChatSentAt.delete(targetPlayerId)
     this.syncOfflineState()
 
     if (wasHost) {
@@ -359,6 +406,7 @@ export class Room {
         this.clearTimers()
         this.round = null
         this.status = 'lobby'
+        this.applyPendingSettings()
         for (const remaining of this.players.values()) {
           remaining.hand = []
           remaining.roundStatus = 'waiting'
@@ -393,6 +441,7 @@ export class Room {
       }
     }
 
+    this.refreshHallOfFame()
     this.broadcast({ type: 'playerRemoved', payload: { playerId: targetPlayerId, displayName: target.displayName } })
   }
 
@@ -413,6 +462,7 @@ export class Room {
   }
 
   private beginRound(): void {
+    this.applyPendingSettings()
     if (this.roundNumber > 0) {
       const shuffledPlayers = shuffle([...this.players.values()])
       this.players.clear()
@@ -560,6 +610,9 @@ export class Room {
       } else {
         player.roundStatus = 'finished'
         round.finishedOrder.push(playerId)
+        if (this.activePlayers().length > 1) {
+          this.sendTo(playerId, { type: 'roomChatHistory', payload: this.getVisibleChatHistory(player) })
+        }
       }
     }
 
@@ -656,18 +709,8 @@ export class Room {
       throw new Error('Not eligible to bomb')
     }
     if (!hasBomb(player.hand)) throw new Error('You do not have a bomb')
+    // Keep phase='bombWindow' and bombWindowDeadline untouched so the bomb countdown continues seamlessly without leaking intent to opponents
     player.afk = false
-
-    if (this.bombWindowTimer) {
-      clearTimeout(this.bombWindowTimer)
-      this.bombWindowTimer = null
-    }
-    round.phase = 'playing'
-    round.bombWindowDeadline = null
-    round.activePlayerId = playerId
-    round.turnMode = 'respond'
-    this.scheduleTurn(10)
-    this.broadcast()
   }
 
   pass(playerId: string): void {
@@ -790,7 +833,9 @@ export class Room {
     this.status = 'closed'
     this.allOfflineSince = null
     this.clearTimers()
-    this.broadcastEvent({ type: 'roomClosed', payload: { joinCode: this.joinCode, leaderboard: this.getLeaderboard() } })
+    const finalLeaderboard = this.getLeaderboard()
+    this.purgeRoomData()
+    this.broadcastEvent({ type: 'roomClosed', payload: { joinCode: this.joinCode, leaderboard: finalLeaderboard } })
     for (const player of this.players.values()) {
       player.online = false
       player.socket = undefined
@@ -846,6 +891,56 @@ export class Room {
     this.broadcast()
   }
 
+  updateSettings(playerId: string, input: { deckCount: number; idleTimeoutSeconds: number; applyNow?: boolean }): void {
+    this.requireHost(playerId)
+    const nextDeckCount = Math.round(Number(input.deckCount))
+    const nextIdleSeconds = Math.round(Number(input.idleTimeoutSeconds))
+    if (!Number.isInteger(nextDeckCount) || nextDeckCount < 1 || nextDeckCount > 60) {
+      throw new Error('Jumlah deck harus antara 1 sampai 60')
+    }
+    if (!Number.isInteger(nextIdleSeconds) || nextIdleSeconds < 3 || nextIdleSeconds > 300) {
+      throw new Error('Waktu giliran harus antara 3 sampai 300 detik')
+    }
+    const applyNow = Boolean(input.applyNow)
+
+    if (applyNow) {
+      const eligible = [...this.players.values()].filter((player) => player.online)
+      if (eligible.length < 2) {
+        throw new Error('Minimal 2 pemain online diperlukan untuk memuat ulang game sekarang')
+      }
+      this.settings = {
+        ...this.settings,
+        deckCount: nextDeckCount,
+        idleTimeoutSeconds: nextIdleSeconds
+      }
+      this.pendingSettings = null
+      this.clearTimers()
+      this.beginRound()
+      return
+    }
+
+    if (this.status === 'inRound' && this.round) {
+      if (nextDeckCount === this.settings.deckCount && nextIdleSeconds === this.settings.idleTimeoutSeconds) {
+        this.pendingSettings = null
+      } else {
+        this.pendingSettings = {
+          deckCount: nextDeckCount,
+          idleTimeoutSeconds: nextIdleSeconds
+        }
+      }
+      this.broadcast()
+      return
+    }
+
+    this.settings = {
+      ...this.settings,
+      deckCount: nextDeckCount,
+      idleTimeoutSeconds: nextIdleSeconds
+    }
+    this.pendingSettings = null
+    this.broadcast()
+  }
+
   cancelAfk(playerId: string): void {
     const player = this.requirePlayer(playerId)
     if (!player.afk) return
@@ -865,6 +960,13 @@ export class Room {
     switch (message.type) {
       case 'renameRoom': this.rename(playerId, String(payload.name ?? '')); break
       case 'renamePlayer': this.renamePlayer(playerId, String(payload.name ?? '')); break
+      case 'updateRoomSettings':
+        this.updateSettings(playerId, {
+          deckCount: Number(payload.deckCount),
+          idleTimeoutSeconds: Number(payload.idleTimeoutSeconds),
+          applyNow: Boolean(payload.applyNow)
+        })
+        break
       case 'startRound': this.startRound(playerId); break
       case 'restartRound': this.restartRound(playerId); break
       case 'pauseGame': this.pauseGame(playerId); break
@@ -875,6 +977,7 @@ export class Room {
       case 'pass': this.pass(playerId); break
       case 'getRoomLeaderboard': this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() }); break
       case 'sendEmote': this.sendEmote(playerId, String(payload.emote ?? '')); break
+      case 'sendChat': this.sendChat(playerId, String(payload.text ?? '')); break
       case 'playSoundboard': this.playSoundboard(playerId, String(payload.clipId ?? ''), String(payload.clipName ?? '')); break
       case 'kickPlayer': this.kickPlayer(playerId, String(payload.targetPlayerId ?? '')); break
       case 'leaveRoom': this.leave(playerId); break
@@ -919,7 +1022,11 @@ export class Room {
     round.inheritanceDeadline = null
     round.bombWindowDeadline = null
     round.turnMode = null
+    this.applyPendingSettings()
     this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), [...this.players.values()])
+    this.lastLoserPlayerId = round.loserPlayerId ?? null
+    this.refreshHallOfFame()
+    this.broadcastEvent({ type: 'roomChatHistory', payload: [...this.chatHistory] })
     this.broadcast({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
   }
 
@@ -1014,8 +1121,9 @@ export class Room {
       }
       round.playHistory.push(winRecord)
 
+      const playedAllTwos = winner.cards.every((card) => card.rank === '2')
+      const lostOnLastTwo = !hasPlayableCards(winnerPlayer.hand) && playedAllTwos && this.settings.loseOnLastCardTwo
       if (!hasPlayableCards(winnerPlayer.hand)) {
-        const lostOnLastTwo = winner.cards.every((card) => card.rank === '2') && this.settings.loseOnLastCardTwo
         if (lostOnLastTwo) {
           winnerPlayer.roundStatus = 'lost'
           round.loserPlayerId = winner.playerId
@@ -1023,16 +1131,59 @@ export class Room {
         } else {
           winnerPlayer.roundStatus = 'finished'
           round.finishedOrder.push(winner.playerId)
+          if (this.activePlayers().length > 1) {
+            this.sendTo(winner.playerId, { type: 'roomChatHistory', payload: this.getVisibleChatHistory(winnerPlayer) })
+          }
         }
       }
 
-      round.lastPlay = null
-      round.leadPlayerId = null
-      round.passedPlayerIds = []
-      round.turnMode = 'lead'
-      round.activePlayerId = winnerPlayer.online && winnerPlayer.roundStatus === 'active' && hasPlayableCards(winnerPlayer.hand)
-        ? winner.playerId
-        : this.nextEligible(winner.playerId) ?? this.firstOnlineActive(round.playersOrder)
+      const opensBombWindow = winner.combination.type === 'single' && winner.combination.highRank === '2' && !lostOnLastTwo
+      const autoContinue = !lostOnLastTwo && winner.combination.highRank === '2' && !opensBombWindow
+
+      if (lostOnLastTwo) {
+        round.lastPlay = winRecord
+        round.leadPlayerId = null
+        round.passedPlayerIds = []
+      } else if (opensBombWindow) {
+        round.lastPlay = winRecord
+        round.leadPlayerId = winner.playerId
+        round.turnMode = 'respond'
+        round.passedPlayerIds = []
+        round.phase = 'bombWindow'
+        round.activePlayerId = null
+        round.turnDeadline = null
+        round.bombWindowDeadline = Date.now() + BOMB_WINDOW_DURATION_MS
+        this.scheduleBombWindow(winner.playerId)
+      } else if (autoContinue) {
+        round.lastPlay = null
+        round.leadPlayerId = null
+        round.passedPlayerIds = []
+        round.turnMode = 'lead'
+        round.activePlayerId = winnerPlayer.online && winnerPlayer.roundStatus === 'active' && hasPlayableCards(winnerPlayer.hand)
+          ? winner.playerId
+          : this.nextEligible(winner.playerId) ?? this.firstOnlineActive(round.playersOrder)
+      } else {
+        round.lastPlay = winRecord
+        round.leadPlayerId = winner.playerId
+        round.passedPlayerIds = []
+        round.turnMode = 'respond'
+        if (!hasPlayableCards(winnerPlayer.hand) && this.activePlayers().length > 1) {
+          round.phase = 'inheritance'
+          round.activePlayerId = null
+          round.turnDeadline = null
+          round.inheritanceSubmissions.clear()
+          round.inheritancePassedIds = []
+          round.inheritanceDeadline = Date.now() + 10000
+          this.scheduleInheritance()
+        } else {
+          const nextResponder = this.nextRespondEligible(winner.playerId)
+          if (nextResponder) {
+            round.activePlayerId = nextResponder
+          } else {
+            this.resetTrickToLead(winner.playerId)
+          }
+        }
+      }
 
       resolution = {
         id: crypto.randomUUID(),
@@ -1251,7 +1402,10 @@ export class Room {
       displayName: this.displayName,
       status: this.status,
       settings: this.settings,
+      pendingSettings: this.pendingSettings,
       hostPlayerId: this.hostPlayerId,
+      topLeaderPlayerId: this.topLeaderPlayerId,
+      lastLoserPlayerId: this.lastLoserPlayerId,
       players: [...this.players.values()].map((player) => ({
         playerId: player.playerId,
         seatCode: player.seatCode,
@@ -1287,6 +1441,52 @@ export class Room {
       spectatorHands,
       reconnectToken: player.reconnectToken
     }
+  }
+
+  private isSpectatorInActiveRound(player: Player): boolean {
+    return this.status === 'inRound'
+      && Boolean(this.round)
+      && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
+  }
+
+  private getVisibleChatHistory(viewer: Player): RoomChatMessage[] {
+    if (this.status !== 'inRound' || !this.round || this.isSpectatorInActiveRound(viewer)) {
+      return [...this.chatHistory]
+    }
+    const activeRoundNumber = this.round.roundNumber
+    return this.chatHistory.filter(
+      (msg) => !(msg.spectatorOnly && msg.roundNumber === activeRoundNumber)
+    )
+  }
+
+  sendChat(playerId: string, rawText: string): RoomChatMessage {
+    const player = this.requirePlayer(playerId)
+    const cleaned = rawText.replace(/\s+/g, ' ').trim().slice(0, MAX_CHAT_LENGTH)
+    if (!cleaned) throw new Error('Pesan chat tidak boleh kosong')
+    const currentTime = this.now()
+    const prevSent = this.lastChatSentAt.get(playerId) ?? -Infinity
+    if (currentTime - prevSent < CHAT_COOLDOWN_MS) {
+      throw new Error('Terlalu cepat mengirim pesan, tunggu sebentar')
+    }
+    this.lastChatSentAt.set(playerId, currentTime)
+    const spectatorOnly = this.isSpectatorInActiveRound(player)
+    const chatMessage: RoomChatMessage = {
+      id: crypto.randomUUID(),
+      playerId,
+      displayName: player.displayName,
+      text: cleaned,
+      sentAt: currentTime,
+      ...(spectatorOnly ? { spectatorOnly: true, roundNumber: this.round?.roundNumber ?? null } : {})
+    }
+    this.chatHistory.push(chatMessage)
+    if (this.chatHistory.length > MAX_CHAT_HISTORY) {
+      this.chatHistory.splice(0, this.chatHistory.length - MAX_CHAT_HISTORY)
+    }
+    for (const recipient of this.players.values()) {
+      if (spectatorOnly && !this.isSpectatorInActiveRound(recipient)) continue
+      this.sendTo(recipient.playerId, { type: 'roomChat', payload: chatMessage })
+    }
+    return chatMessage
   }
 
   sendEmote(playerId: string, rawEmote: string): void {
@@ -1356,13 +1556,15 @@ export interface RoomManagerOptions {
   emptyRoomTtlMs?: number
   inactiveRoomTtlMs?: number
   sweepIntervalMs?: number
+  dbPath?: string
+  purgeOrphanedOnStart?: boolean
   now?: () => number
   onRoomsClosed?: (joinCodes: string[]) => void
 }
 
 export class RoomManager {
   private readonly roomsByCode = new Map<string, Room>()
-  private readonly leaderboard = new LeaderboardStore()
+  private readonly leaderboard: LeaderboardStore
   private readonly emptyRoomTtlMs: number
   private readonly inactiveRoomTtlMs: number
   private readonly now: () => number
@@ -1370,6 +1572,10 @@ export class RoomManager {
   private sweepTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(options: RoomManagerOptions = {}) {
+    this.leaderboard = new LeaderboardStore(options.dbPath)
+    if (options.purgeOrphanedOnStart) {
+      this.leaderboard.deleteAllRooms()
+    }
     this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? DEFAULT_EMPTY_ROOM_TTL_MS
     this.inactiveRoomTtlMs = options.inactiveRoomTtlMs ?? DEFAULT_INACTIVE_ROOM_TTL_MS
     this.now = options.now ?? Date.now

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomListItem } from '@pokeran/game'
+import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomChatMessage, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
 import {
   announceCardCombination,
@@ -20,6 +20,7 @@ import {
   playCardHoverSound,
   playCardSelectSound,
   playCardsPlayedSound,
+  playChatMessageSound,
   playDealSound,
   playOpponentTurnSound,
   playPassSound,
@@ -41,6 +42,7 @@ import {
   setClipVolume,
   setSoundMuted,
   setSoundVolume,
+  stopActiveSoundboardClip,
   toggleMutedSoundboardPlayer,
   unlockAudio
 } from './audio/soundEffects.ts'
@@ -115,6 +117,8 @@ export default function App() {
   const [bgmEnabled, setBgmEnabledState] = useState(() => isBacksoundEnabled())
   const [bgmVolume, setBgmVolumeState] = useState(() => getBacksoundVolume())
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [roomSettingsOpen, setRoomSettingsOpen] = useState(false)
+  const [roomMenuOpen, setRoomMenuOpen] = useState(false)
   const [roundResultModalOpen, setRoundResultModalOpen] = useState(false)
   const [declinedBombKey, setDeclinedBombKey] = useState<string | null>(null)
   const [leaderboardDrawerOpen, setLeaderboardDrawerOpen] = useState(false)
@@ -127,13 +131,22 @@ export default function App() {
   const [bombBlast, setBombBlast] = useState<BombBlastState | null>(null)
   const [warisanNotice, setWarisanNotice] = useState<InheritanceResult | null>(null)
   const [turnSplash, setTurnSplash] = useState<{ key: string; mode: string } | null>(null)
+  const [chatMessages, setChatMessages] = useState<RoomChatMessage[]>([])
+  const [chatOpen, setChatOpen] = useState(false)
+  const [unreadChatCount, setUnreadChatCount] = useState(0)
+  const [chatPopups, setChatPopups] = useState<RoomChatMessage[]>([])
+  const [seatChatBubbles, setSeatChatBubbles] = useState<Record<string, RoomChatMessage>>({})
   const apiBaseUrl = useMemo(() => getApiBaseUrl(), [])
   const roomRef = useRef<PrivateRoomState | null>(null)
   roomRef.current = room
+  const chatOpenRef = useRef(false)
+  chatOpenRef.current = chatOpen
+  const burgerButtonRef = useRef<HTMLButtonElement | null>(null)
   const soundboardClipsRef = useRef<SoundboardClip[]>([])
   soundboardClipsRef.current = soundboardClips
   const mutedSoundboardIdsRef = useRef<string[]>([])
   mutedSoundboardIdsRef.current = mutedSoundboardIds
+  const lastSoundboardPlayerIdRef = useRef<string | null>(null)
   const lastTurnSplashKeyRef = useRef<string | null>(null)
   const animatedRoundsRef = useRef<Set<string>>(new Set())
   const lastWarnedTurnRef = useRef<string | null>(null)
@@ -195,6 +208,8 @@ export default function App() {
     setRoundResultModalOpen(false)
     setLeaderboardDrawerOpen(false)
     setSettingsOpen(false)
+    setRoomSettingsOpen(false)
+    setRoomMenuOpen(false)
     if (bombModalTimerRef.current !== null) {
       window.clearTimeout(bombModalTimerRef.current)
       bombModalTimerRef.current = null
@@ -202,8 +217,15 @@ export default function App() {
     setDealingState(null)
     setPokerFireBurst(null)
     setBombBlast(null)
+    stopActiveSoundboardClip()
+    lastSoundboardPlayerIdRef.current = null
     setWarisanNotice(null)
     setFloatingReactions([])
+    setChatMessages([])
+    setChatOpen(false)
+    setUnreadChatCount(0)
+    setChatPopups([])
+    setSeatChatBubbles({})
     const url = new URL(window.location.href)
     const urlRoom = url.searchParams.get('room')?.trim() ?? ''
     if (urlRoom && (!closedJoinCode || urlRoom === closedJoinCode)) {
@@ -283,6 +305,32 @@ export default function App() {
           setError('')
         } else if (message.type === 'roomLeaderboard') {
           setLeaderboard(message.payload ?? [])
+        } else if (message.type === 'roomChatHistory') {
+          if (Array.isArray(message.payload)) setChatMessages(message.payload)
+        } else if (message.type === 'roomChat') {
+          const chatMsg = message.payload as RoomChatMessage
+          if (chatMsg && chatMsg.id) {
+            setChatMessages((prev) => (prev.some((m) => m.id === chatMsg.id) ? prev : [...prev.slice(-49), chatMsg]))
+            const selfId = roomRef.current?.playerId ?? ''
+            const isOwn = chatMsg.playerId === selfId
+            playChatMessageSound(isOwn)
+            setSeatChatBubbles((prev) => ({ ...prev, [chatMsg.playerId]: chatMsg }))
+            window.setTimeout(() => {
+              setSeatChatBubbles((prev) => {
+                if (prev[chatMsg.playerId]?.id !== chatMsg.id) return prev
+                const next = { ...prev }
+                delete next[chatMsg.playerId]
+                return next
+              })
+            }, 4200)
+            if (!chatOpenRef.current && !isOwn) {
+              setUnreadChatCount((count) => count + 1)
+              setChatPopups((prev) => [...prev.slice(-2), chatMsg])
+              window.setTimeout(() => {
+                setChatPopups((prev) => prev.filter((item) => item.id !== chatMsg.id))
+              }, 4300)
+            }
+          }
         } else if (message.type === 'soundboardUpdated') {
           if (Array.isArray(message.payload)) setSoundboardClips(message.payload)
         } else if (message.type === 'roomEmote' || message.type === 'roomSoundboard') {
@@ -306,6 +354,7 @@ export default function App() {
           if (message.type === 'roomSoundboard' && item.clipId && !mutedSoundboardIdsRef.current.includes(item.playerId)) {
             const audioUrl = `${apiBaseUrl}/api/soundboard/${item.clipId}/audio`
             const clipMeta = soundboardClipsRef.current.find((clip) => clip.id === item.clipId)
+            lastSoundboardPlayerIdRef.current = item.playerId
             void playSoundboardClip(item.clipId, audioUrl, clipMeta?.volumePercent ?? 100)
           }
           setFloatingReactions((prev) => [...prev.slice(-14), reaction])
@@ -781,7 +830,11 @@ export default function App() {
   }, [activeTurnSplashKey, isDealing, isTurn, isPaused, publicRoom?.status, turnSplashMode])
 
   function handleToggleMutePlayerSoundboard(targetPlayerId: string) {
-    setMutedSoundboardIds(toggleMutedSoundboardPlayer(targetPlayerId))
+    const next = toggleMutedSoundboardPlayer(targetPlayerId)
+    setMutedSoundboardIds(next)
+    if (next.includes(targetPlayerId) && lastSoundboardPlayerIdRef.current === targetPlayerId) {
+      stopActiveSoundboardClip()
+    }
   }
 
   function toggleSound() {
@@ -935,6 +988,25 @@ export default function App() {
           <h2>{publicRoom.displayName}</h2>
           <div className="room-submeta">
             <span className="room-code">{text.room.code(publicRoom.joinCode)}</span>
+            {isHost ? (
+              <button
+                type="button"
+                className="room-name-chip room-config-chip"
+                onClick={() => setRoomSettingsOpen(true)}
+                title={text.room.roomConfigTitle}
+              >
+                <span>⚙ {text.room.roomConfigSummary(publicRoom.settings.deckCount, publicRoom.settings.idleTimeoutSeconds)}</span>
+              </button>
+            ) : (
+              <span className="room-code room-config-readonly">
+                {text.room.roomConfigSummary(publicRoom.settings.deckCount, publicRoom.settings.idleTimeoutSeconds)}
+              </span>
+            )}
+            {publicRoom.pendingSettings && (
+              <span className="room-pending-chip">
+                {text.room.roomConfigPendingBadge(publicRoom.pendingSettings.deckCount, publicRoom.pendingSettings.idleTimeoutSeconds)}
+              </span>
+            )}
             {currentPlayer && (
               <button
                 type="button"
@@ -949,23 +1021,18 @@ export default function App() {
         </div>
         <div className="top-actions">
           <span className={connected ? 'status-pill online' : 'status-pill'}>{connected ? text.room.online : text.room.offline}</span>
-          <button className="ghost-button" onClick={() => setView('soundboard')}>{text.room.uploadSoundboardButton}</button>
-          <button className="ghost-button" onClick={() => setSettingsOpen(true)}>{text.room.settingsButton}</button>
-          <button className="ghost-button" onClick={copyInviteLink}>{inviteCopied ? text.room.inviteCopied : text.room.shareInvite}</button>
-          <button className="ghost-button" aria-expanded={leaderboardDrawerOpen} onClick={() => { send('getRoomLeaderboard'); setLeaderboardDrawerOpen(true) }}>{text.room.leaderboardButton}</button>
-          {isHost && publicRoom.status === 'inRound' && (
-            <button
-              className={`ghost-button ${isPaused ? 'pause-active-btn' : ''}`}
-              onClick={() => send(isPaused ? 'resumeGame' : 'pauseGame')}
-            >
-              {isPaused ? text.room.resumeGameButton : text.room.pauseGameButton}
-            </button>
-          )}
-          {isHost && publicRoom.status === 'inRound' && (
-            <button className="ghost-button restart-button" onClick={() => send('restartRound')} title={text.room.restartRoundHint}>{text.room.restartRoundButton}</button>
-          )}
-          <button type="button" className={isHost ? 'ghost-button' : 'danger-button'} onClick={leaveRoom}>{text.room.leaveButton}</button>
-          {isHost && <button type="button" className="danger-button" onClick={() => send('closeRoom')}>{text.room.closeButton}</button>}
+          <button
+            ref={burgerButtonRef}
+            type="button"
+            className={`ghost-button burger-menu-btn ${roomMenuOpen ? 'active' : ''}`}
+            aria-expanded={roomMenuOpen}
+            aria-label={text.room.menuTitle}
+            onClick={() => setRoomMenuOpen((prev) => !prev)}
+          >
+            <BurgerIcon />
+            <span>{text.room.menuButton}</span>
+            {unreadChatCount > 0 && <span className="chat-unread-pill">{unreadChatCount > 9 ? '9+' : unreadChatCount}</span>}
+          </button>
         </div>
       </header>
       {error && <div className="error-banner">{error}</div>}
@@ -975,6 +1042,7 @@ export default function App() {
           isHost={isHost}
           currentPlayerId={room.playerId}
           mutedSoundboardIds={mutedSoundboardIds}
+          seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onStart={() => send('startRound')}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
@@ -987,6 +1055,7 @@ export default function App() {
           currentPlayerId={room.playerId}
           canStartNext={canStartNextRound}
           mutedSoundboardIds={mutedSoundboardIds}
+          seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onStart={() => send('startRound')}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
@@ -1020,6 +1089,7 @@ export default function App() {
           soundboardClips={soundboardClips}
           clipVolumes={clipVolumes}
           mutedSoundboardIds={mutedSoundboardIds}
+          seatChatBubbles={seatChatBubbles}
           isPaused={isPaused}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onPauseResume={() => send(isPaused ? 'resumeGame' : 'pauseGame')}
@@ -1076,6 +1146,62 @@ export default function App() {
           onClose={() => setSettingsOpen(false)}
         />
       )}
+      {roomMenuOpen && (
+        <RoomMenuOverlay
+          room={publicRoom}
+          anchorRef={burgerButtonRef}
+          isHost={isHost}
+          isPaused={isPaused}
+          inviteCopied={inviteCopied}
+          unreadChatCount={unreadChatCount}
+          onClose={() => setRoomMenuOpen(false)}
+          onOpenSoundboard={() => { setRoomMenuOpen(false); setView('soundboard') }}
+          onOpenSettings={() => { setRoomMenuOpen(false); setSettingsOpen(true) }}
+          onOpenRoomSettings={() => { setRoomMenuOpen(false); setRoomSettingsOpen(true) }}
+          onCopyInvite={copyInviteLink}
+          onOpenChat={() => {
+            setRoomMenuOpen(false)
+            setChatOpen(true)
+            setUnreadChatCount(0)
+            setChatPopups([])
+          }}
+          onOpenLeaderboard={() => {
+            setRoomMenuOpen(false)
+            send('getRoomLeaderboard')
+            setLeaderboardDrawerOpen(true)
+          }}
+          onTogglePause={() => {
+            setRoomMenuOpen(false)
+            send(isPaused ? 'resumeGame' : 'pauseGame')
+          }}
+          onRestartRound={() => {
+            setRoomMenuOpen(false)
+            send('restartRound')
+          }}
+          onLeaveRoom={() => {
+            setRoomMenuOpen(false)
+            leaveRoom()
+          }}
+          onCloseRoom={() => {
+            setRoomMenuOpen(false)
+            send('closeRoom')
+          }}
+        />
+      )}
+      {isHost && roomSettingsOpen && (
+        <RoomSettingsModal
+          room={publicRoom}
+          onApply={(nextDeckCount, nextIdleSeconds, applyNow) => {
+            send('updateRoomSettings', {
+              deckCount: nextDeckCount,
+              idleTimeoutSeconds: nextIdleSeconds,
+              applyNow
+            })
+            setRoomSettingsOpen(false)
+          }}
+          onClose={() => setRoomSettingsOpen(false)}
+        />
+      )}
       {showBombPrompt && publicRoom.round?.lastPlay && (
         <BombPromptModal
           playedBy={publicRoom.players.find((p) => p.playerId === publicRoom.round?.lastPlay?.playerId)?.displayName ?? 'Pemain'}
@@ -1118,6 +1244,24 @@ export default function App() {
         />
       )}
       {bombBlast && <BombExplosionOverlay blast={bombBlast} key={bombBlast.key} />}
+      <RoomChatWidget
+        room={publicRoom}
+        currentPlayerId={room.playerId}
+        isSpectatorChatMode={Boolean(
+          isInRound && (currentPlayer?.roundStatus === 'finished' || currentPlayer?.roundStatus === 'autoWinner')
+        )}
+        messages={chatMessages}
+        popups={chatPopups}
+        open={chatOpen}
+        unreadCount={unreadChatCount}
+        onOpen={() => {
+          setChatOpen(true)
+          setUnreadChatCount(0)
+          setChatPopups([])
+        }}
+        onClose={() => setChatOpen(false)}
+        onSendMessage={(msgText) => send('sendChat', { text: msgText })}
+      />
       {isInRound && currentPlayer?.afk && currentPlayer.roundStatus === 'active' && !isPaused && (
         <div className="afk-confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="afk-confirm-title">
           <div className="panel afk-confirm-card">
@@ -1161,6 +1305,7 @@ function Lobby({
   isHost,
   currentPlayerId,
   mutedSoundboardIds,
+  seatChatBubbles,
   onToggleMuteSoundboard,
   onStart,
   onKickPlayer
@@ -1169,6 +1314,7 @@ function Lobby({
   isHost: boolean
   currentPlayerId: string
   mutedSoundboardIds: string[]
+  seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard: (playerId: string) => void
   onStart: () => void
   onKickPlayer: (playerId: string) => void
@@ -1181,7 +1327,7 @@ function Lobby({
         <p>{text.room.lobbyDescription}</p>
         {isHost && <button className="primary-button" onClick={onStart}>{text.room.shuffleStart}</button>}
       </div>
-      <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
+      <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} seatChatBubbles={seatChatBubbles} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
     </section>
   )
 }
@@ -1192,6 +1338,7 @@ function BetweenRounds({
   currentPlayerId,
   canStartNext,
   mutedSoundboardIds,
+  seatChatBubbles,
   onToggleMuteSoundboard,
   onStart,
   onKickPlayer,
@@ -1202,6 +1349,7 @@ function BetweenRounds({
   currentPlayerId: string
   canStartNext: boolean
   mutedSoundboardIds: string[]
+  seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard: (playerId: string) => void
   onStart: () => void
   onKickPlayer: (playerId: string) => void
@@ -1241,7 +1389,7 @@ function BetweenRounds({
         {leaderboard.length ? <Leaderboard rows={leaderboard} /> : <p className="muted">{text.room.leaderboardEmpty}</p>}
         <RoundHandsReveal room={room} currentPlayerId={currentPlayerId} />
         <p className="eyebrow between-players-heading">{text.room.players}</p>
-        <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
+        <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} seatChatBubbles={seatChatBubbles} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
       </div>
     </section>
   )
@@ -1618,7 +1766,7 @@ function WarisanResolvedOverlay({ result, isSelfWinner }: { result: InheritanceR
           </div>
         )}
 
-        {isSelfWinner && (
+        {isSelfWinner && !result.wonBySubmission && (
           <span className="your-turn-screen-mode warisan-self-turn">
             {text.room.turnYou} · {text.room.leadMode}
           </span>
@@ -1689,6 +1837,7 @@ function SeatGrid({
   canKick = false,
   currentPlayerId,
   mutedSoundboardIds = [],
+  seatChatBubbles,
   onToggleMuteSoundboard,
   onKickPlayer
 }: {
@@ -1696,6 +1845,7 @@ function SeatGrid({
   canKick?: boolean
   currentPlayerId?: string
   mutedSoundboardIds?: string[]
+  seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard?: (playerId: string) => void
   onKickPlayer?: (playerId: string) => void
 }) {
@@ -1720,6 +1870,9 @@ function SeatGrid({
         const isSelf = player.playerId === currentPlayerId
         const isSoundMutedByMe = mutedSoundboardIds.includes(player.playerId)
         const isAfk = inRound && Boolean(player.afk) && !isWinner && player.roundStatus === 'active'
+        const isLastLoser = Boolean(room.lastLoserPlayerId && room.lastLoserPlayerId === player.playerId)
+        const isTopLeader = Boolean(!isLastLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === player.playerId)
+        const activeChatBubble = seatChatBubbles?.[player.playerId]
         const isConfirmingKick = confirmKickId === player.playerId
         const statusLabel = isAfk
           ? text.room.afkStatus
@@ -1735,69 +1888,92 @@ function SeatGrid({
                     ? text.room.online
                     : text.room.offline
         return (
-          <article className={`seat-card ${player.isHost ? 'host' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''}`} key={player.playerId}>
-            <div className="seat-number">{player.seatCode}</div>
-            <div className="seat-info">
-              <strong>
-                {isWinner && <CrownIcon />}
-                <MarqueeName text={player.displayName} />
-              </strong>
-              <p className="seat-status-line">
-                {isAfk && <span className="seat-afk-badge">{text.room.afkBadge}</span>}
-                <span>{statusLabel}</span>
-              </p>
-            </div>
-            <div className="seat-meta">
-              <span className="seat-meta-main">
-                {inRound && (
-                  isWinner
-                    ? <span className="seat-winner-badge"><CrownIcon /> {place > 0 ? `#${place}` : text.room.finished}</span>
-                    : <span className="seat-cards">{text.room.cardCount(player.cardCount)}</span>
-                )}
-                <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
-              </span>
-              {((!isSelf && Boolean(onToggleMuteSoundboard)) || canKickTarget) && (
-                <span className="seat-meta-actions">
-                  {!isSelf && onToggleMuteSoundboard && (
-                    <button
-                      type="button"
-                      className={`seat-sound-btn ${isSoundMutedByMe ? 'muted' : ''}`}
-                      title={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
-                      aria-label={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
-                      aria-pressed={isSoundMutedByMe}
-                      onClick={() => onToggleMuteSoundboard(player.playerId)}
-                    >
-                      <SpeakerIcon muted={isSoundMutedByMe} />
-                    </button>
+          <div className="seat-card-wrap" key={player.playerId}>
+            <article
+              className={`seat-card ${player.isHost ? 'host' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''} ${isTopLeader ? 'top-leader' : ''} ${isLastLoser ? 'last-loser' : ''}`}
+            >
+              <div className="seat-number">{player.seatCode}</div>
+              <div className="seat-info">
+                <strong
+                  className={isTopLeader ? 'is-fire-leader' : isLastLoser ? 'is-round-loser' : undefined}
+                  title={isTopLeader ? text.room.topLeaderTooltip : isLastLoser ? text.room.lastLoserTooltip : undefined}
+                >
+                  {isTopLeader && <FlameLeaderIcon />}
+                  {isLastLoser && <LoserBadgeIcon />}
+                  {isWinner && !isTopLeader && <CrownIcon />}
+                  <span className="seat-name-fire-box">
+                    {isTopLeader && <NameFireAura />}
+                    <MarqueeName text={player.displayName} />
+                  </span>
+                </strong>
+                <p className="seat-status-line">
+                  {isLastLoser && <span className="seat-loser-badge">{text.room.playerListLoserBadge}</span>}
+                  {isAfk && <span className="seat-afk-badge">{text.room.afkBadge}</span>}
+                  <span>{statusLabel}</span>
+                </p>
+              </div>
+              <div className="seat-meta">
+                <span className="seat-meta-main">
+                  {inRound && (
+                    isWinner
+                      ? <span className="seat-winner-badge"><CrownIcon /> {place > 0 ? `#${place}` : text.room.finished}</span>
+                      : <span className="seat-cards">{text.room.cardCount(player.cardCount)}</span>
                   )}
-                  {canKickTarget && (
-                    <button
-                      type="button"
-                      className={`seat-kick-btn ${isConfirmingKick ? 'confirm' : ''}`}
-                      title={text.room.kickPlayerTitle(player.displayName)}
-                      onClick={() => {
-                        if (isConfirmingKick) {
-                          setConfirmKickId(null)
-                          onKickPlayer?.(player.playerId)
-                        } else {
-                          setConfirmKickId(player.playerId)
-                        }
-                      }}
-                    >
-                      {isConfirmingKick ? text.room.kickConfirmButton : text.room.kickButton}
-                    </button>
-                  )}
+                  <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
                 </span>
-              )}
-            </div>
-          </article>
+                {((!isSelf && Boolean(onToggleMuteSoundboard)) || canKickTarget) && (
+                  <span className="seat-meta-actions">
+                    {!isSelf && onToggleMuteSoundboard && (
+                      <button
+                        type="button"
+                        className={`seat-sound-btn ${isSoundMutedByMe ? 'muted' : ''}`}
+                        title={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
+                        aria-label={isSoundMutedByMe ? text.room.unmutePlayerSoundTitle(player.displayName) : text.room.mutePlayerSoundTitle(player.displayName)}
+                        aria-pressed={isSoundMutedByMe}
+                        onClick={() => onToggleMuteSoundboard(player.playerId)}
+                      >
+                        <SpeakerIcon muted={isSoundMutedByMe} />
+                      </button>
+                    )}
+                    {canKickTarget && (
+                      <button
+                        type="button"
+                        className={`seat-kick-btn ${isConfirmingKick ? 'confirm' : ''}`}
+                        title={text.room.kickPlayerTitle(player.displayName)}
+                        onClick={() => {
+                          if (isConfirmingKick) {
+                            setConfirmKickId(null)
+                            onKickPlayer?.(player.playerId)
+                          } else {
+                            setConfirmKickId(player.playerId)
+                          }
+                        }}
+                      >
+                        {isConfirmingKick ? text.room.kickConfirmButton : text.room.kickButton}
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+            </article>
+            {activeChatBubble && (
+              <div
+                className={`seat-chat-bubble ${activeChatBubble.spectatorOnly ? 'spectator' : ''}`}
+                key={activeChatBubble.id}
+                aria-hidden="true"
+              >
+                {activeChatBubble.spectatorOnly && <span className="seat-chat-spec-tag">{text.room.chatSpectatorBadge}</span>}
+                <span className="seat-chat-bubble-text">{activeChatBubble.text}</span>
+              </div>
+            )}
+          </div>
         )
       })}
     </div>
   )
 }
 
-function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
+function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, seatChatBubbles, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; seatChatBubbles?: Record<string, RoomChatMessage>; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
   const play = room.round?.lastPlay
   const history = room.round?.playHistory ?? []
   const playerNames = useMemo(
@@ -1943,7 +2119,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               <button type="button" className="panel-toggle-btn" onClick={() => setShowPlayersPanel(false)} title={text.room.hidePanel} aria-label={text.room.hidePanel}>✕</button>
             </div>
           </div>
-          <SeatGrid room={room} canKick={isHost} currentPlayerId={privateState.playerId} mutedSoundboardIds={mutedSoundboardIds} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
+          <SeatGrid room={room} canKick={isHost} currentPlayerId={privateState.playerId} mutedSoundboardIds={mutedSoundboardIds} seatChatBubbles={seatChatBubbles} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
           <div className="rule-note">{text.room.ruleNote}</div>
         </aside>
       )}
@@ -2521,8 +2697,585 @@ function CrownIcon() {
   )
 }
 
+function FlameLeaderIcon() {
+  return (
+    <svg className="flame-leader-icon" viewBox="0 0 24 26" aria-hidden="true">
+      <path
+        className="flame-outer-tongue"
+        d="M12.8 1.4c.5 3.6-1.9 5.7-3.4 8-1.8 2.7-1.6 5.4.3 7.2-.6-1.9.2-3.7 1.9-4.9-.2 2.2 1.2 3.6 1.8 5.4.9 2.5-.5 5.3-3.1 6.4 5.5-.1 9.5-4.1 9.5-9.5 0-4.4-2.8-7.4-4.2-9.6-.5 1.5-1.2 2.4-2.3 2.9.6-1.8.6-3.9-.5-5.9Z"
+        fill="#ff511c"
+      />
+      <path
+        className="flame-mid-tongue"
+        d="M11.6 5.2c-3.9 3.6-6.6 7.5-6.6 11.7 0 4.5 3.3 7.7 7.4 7.7 4 0 7-3.1 7-7.2 0-3.2-1.8-5.9-3.6-8-.2 1.5-1 2.5-2.1 3 .6-2.3.1-4.9-2.1-7.2Z"
+        fill="#ff9224"
+      />
+      <path
+        className="flame-core-tongue"
+        d="M12.1 11.4c-1.8 2.1-3.1 4.2-3.1 6.5 0 2.5 1.7 4.4 3.8 4.4s3.7-1.8 3.7-4.2c0-1.9-1-3.4-2.1-4.8-.1.9-.6 1.5-1.2 1.8.3-1.2.1-2.5-1.1-3.7Z"
+        fill="#fff199"
+      />
+    </svg>
+  )
+}
+
+function NameFireAura() {
+  return (
+    <span className="seat-fire-aura" aria-hidden="true">
+      <svg className="seat-fire-licks" viewBox="0 0 180 34" preserveAspectRatio="none">
+        <path
+          className="fire-lick-back"
+          d="M0 34 Q10 12 20 26 T42 18 T66 25 T90 11 T114 24 T138 15 T160 25 T180 34 Z"
+          fill="rgba(255, 74, 20, 0.34)"
+        />
+        <path
+          className="fire-lick-front"
+          d="M4 34 Q18 18 30 28 T56 14 T82 27 T106 16 T130 27 T154 17 T178 34 Z"
+          fill="rgba(255, 178, 46, 0.28)"
+        />
+      </svg>
+      <span className="seat-fire-ember e1" />
+      <span className="seat-fire-ember e2" />
+      <span className="seat-fire-ember e3" />
+      <span className="seat-fire-ember e4" />
+    </span>
+  )
+}
+
+function LoserBadgeIcon() {
+  return (
+    <svg className="loser-skull-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M12 2.5c-5 0-8.5 3.5-8.5 8.2 0 2.9 1.3 5.2 3.4 6.6v3.2a1 1 0 0 0 1.5.86L10.5 20l1.5 1.3 1.5-1.3 2.1 1.36a1 1 0 0 0 1.5-.86v-3.2c2.1-1.4 3.4-3.7 3.4-6.6 0-4.7-3.5-8.2-8.5-8.2Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinejoin="round"
+      />
+      <path d="M7.8 9.6l2.6 2.6m0-2.6-2.6 2.6M13.6 9.6l2.6 2.6m0-2.6-2.6 2.6" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 function Leaderboard({ rows }: { rows: LeaderboardEntry[] }) {
   return <div className="leaderboard">{rows.map((row, index) => <div className="leaderboard-row" key={row.playerId}><b>{index === 0 && row.wins > 0 ? <CrownIcon /> : null}#{index + 1}</b><span>{row.displayName}</span><span>{text.leaderboard.wins(row.wins)}</span><strong>{text.leaderboard.losses(row.losses)}</strong></div>)}</div>
+}
+
+function ChatBubbleIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  )
+}
+
+function BurgerIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" aria-hidden="true">
+      <line x1="4" y1="7" x2="20" y2="7" />
+      <line x1="4" y1="12" x2="20" y2="12" />
+      <line x1="4" y1="17" x2="20" y2="17" />
+    </svg>
+  )
+}
+
+function RoomMenuOverlay({
+  room,
+  anchorRef,
+  isHost,
+  isPaused,
+  inviteCopied,
+  unreadChatCount,
+  onClose,
+  onOpenSoundboard,
+  onOpenSettings,
+  onOpenRoomSettings,
+  onCopyInvite,
+  onOpenChat,
+  onOpenLeaderboard,
+  onTogglePause,
+  onRestartRound,
+  onLeaveRoom,
+  onCloseRoom
+}: {
+  room: PublicRoomState
+  anchorRef: { current: HTMLButtonElement | null }
+  isHost: boolean
+  isPaused: boolean
+  inviteCopied: boolean
+  unreadChatCount: number
+  onClose: () => void
+  onOpenSoundboard: () => void
+  onOpenSettings: () => void
+  onOpenRoomSettings: () => void
+  onCopyInvite: () => void
+  onOpenChat: () => void
+  onOpenLeaderboard: () => void
+  onTogglePause: () => void
+  onRestartRound: () => void
+  onLeaveRoom: () => void
+  onCloseRoom: () => void
+}) {
+  const [anchorPos, setAnchorPos] = useState<{ top: number; right: number }>(() => {
+    const rect = anchorRef.current?.getBoundingClientRect()
+    if (!rect || typeof window === 'undefined') return { top: 72, right: 20 }
+    return {
+      top: Math.max(12, Math.min(window.innerHeight - 220, Math.round(rect.bottom + 10))),
+      right: Math.max(12, Math.round(window.innerWidth - rect.right))
+    }
+  })
+
+  useEffect(() => {
+    const updateAnchor = () => {
+      const rect = anchorRef.current?.getBoundingClientRect()
+      if (!rect) return
+      setAnchorPos({
+        top: Math.max(12, Math.min(window.innerHeight - 220, Math.round(rect.bottom + 10))),
+        right: Math.max(12, Math.round(window.innerWidth - rect.right))
+      })
+    }
+    updateAnchor()
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKey)
+    window.addEventListener('resize', updateAnchor)
+    window.addEventListener('scroll', updateAnchor, true)
+    return () => {
+      window.removeEventListener('keydown', handleKey)
+      window.removeEventListener('resize', updateAnchor)
+      window.removeEventListener('scroll', updateAnchor, true)
+    }
+  }, [anchorRef, onClose])
+
+  const cardStyle = {
+    top: `${anchorPos.top}px`,
+    right: `${anchorPos.right}px`,
+    maxHeight: `calc(100dvh - ${anchorPos.top + 16}px)`
+  } as CSSProperties
+
+  const overlay = (
+    <div className="room-menu-backdrop" onClick={onClose}>
+      <div
+        className="panel room-menu-card"
+        style={cardStyle}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-menu-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="drawer-header">
+          <div>
+            <p className="eyebrow">{room.displayName} · {text.room.code(room.joinCode)}</p>
+            <h3 id="room-menu-title">{text.room.menuTitle}</h3>
+          </div>
+          <button type="button" className="ghost-button drawer-icon-btn" onClick={onClose} aria-label={text.room.closeDrawer}>
+            ✕
+          </button>
+        </div>
+
+        <div className="room-menu-group">
+          <p className="room-menu-group-label">{text.room.menuGeneralGroup}</p>
+          <div className="room-menu-grid">
+            <button type="button" className="ghost-button room-menu-item" onClick={onOpenChat}>
+              <span>{text.room.chatButton}</span>
+              {unreadChatCount > 0 && <span className="chat-unread-pill">{unreadChatCount > 9 ? '9+' : unreadChatCount}</span>}
+            </button>
+            <button type="button" className="ghost-button room-menu-item" onClick={onOpenLeaderboard}>
+              <span>{text.room.leaderboardButton}</span>
+            </button>
+            <button type="button" className="ghost-button room-menu-item" onClick={onCopyInvite}>
+              <span>{inviteCopied ? text.room.inviteCopied : text.room.shareInvite}</span>
+            </button>
+            <button type="button" className="ghost-button room-menu-item" onClick={onOpenSoundboard}>
+              <span>{text.room.uploadSoundboardButton}</span>
+            </button>
+            <button type="button" className="ghost-button room-menu-item room-menu-item-wide" onClick={onOpenSettings}>
+              <span>{text.room.settingsButton}</span>
+            </button>
+          </div>
+        </div>
+
+        {isHost && (
+          <div className="room-menu-group">
+            <p className="room-menu-group-label">{text.room.menuHostGroup}</p>
+            <div className="room-menu-grid">
+              <button type="button" className="ghost-button room-menu-item room-menu-item-wide" onClick={onOpenRoomSettings}>
+                <span>{text.room.roomConfigButton}</span>
+                <span className="room-menu-meta">
+                  {text.room.roomConfigSummary(room.settings.deckCount, room.settings.idleTimeoutSeconds)}
+                </span>
+              </button>
+              {room.status === 'inRound' && (
+                <>
+                  <button
+                    type="button"
+                    className={`ghost-button room-menu-item ${isPaused ? 'pause-active-btn' : ''}`}
+                    onClick={onTogglePause}
+                  >
+                    <span>{isPaused ? text.room.resumeGameButton : text.room.pauseGameButton}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-button restart-button room-menu-item"
+                    onClick={onRestartRound}
+                    title={text.room.restartRoundHint}
+                  >
+                    <span>{text.room.restartRoundButton}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="room-menu-group">
+          <p className="room-menu-group-label">{text.room.menuDangerGroup}</p>
+          <div className="room-menu-grid">
+            <button
+              type="button"
+              className={`${isHost ? 'ghost-button' : 'danger-button room-menu-item-wide'} room-menu-item`}
+              onClick={onLeaveRoom}
+            >
+              <span>{text.room.leaveButton}</span>
+            </button>
+            {isHost && (
+              <button type="button" className="danger-button room-menu-item" onClick={onCloseRoom}>
+                <span>{text.room.closeButton}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay
+}
+
+function RoomChatWidget({
+  room,
+  currentPlayerId,
+  isSpectatorChatMode,
+  messages,
+  popups,
+  open,
+  unreadCount,
+  onOpen,
+  onClose,
+  onSendMessage
+}: {
+  room: PublicRoomState
+  currentPlayerId: string
+  isSpectatorChatMode: boolean
+  messages: RoomChatMessage[]
+  popups: RoomChatMessage[]
+  open: boolean
+  unreadCount: number
+  onOpen: () => void
+  onClose: () => void
+  onSendMessage: (text: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const listEl = listRef.current
+    if (listEl) listEl.scrollTop = listEl.scrollHeight
+  }, [open, messages.length])
+
+  useEffect(() => {
+    if (!open) return
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 40)
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('keydown', handleKey)
+    }
+  }, [open, onClose])
+
+  function submitText(raw: string) {
+    const cleaned = raw.trim()
+    if (!cleaned) return
+    onSendMessage(cleaned)
+    setDraft('')
+  }
+
+  const formatTime = (timestamp: number) => {
+    try {
+      return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    } catch {
+      return ''
+    }
+  }
+
+  const widget = (
+    <div className={`room-chat-dock ${open ? 'is-open' : ''}`}>
+      {!open && popups.length > 0 && (
+        <div className="chat-toast-stack" aria-live="polite">
+          {popups.map((msg) => {
+            const isLoser = Boolean(room.lastLoserPlayerId && room.lastLoserPlayerId === msg.playerId)
+            const isFireLeader = Boolean(!isLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === msg.playerId)
+            return (
+              <button
+                type="button"
+                key={msg.id}
+                className={`chat-toast-bubble ${msg.spectatorOnly ? 'spectator' : ''}`}
+                onClick={onOpen}
+              >
+                <span className="chat-toast-meta">
+                  <strong className={isFireLeader ? 'chat-author-fire' : isLoser ? 'chat-author-loser' : undefined}>
+                    {isFireLeader && '🔥 '}
+                    {msg.displayName}
+                  </strong>
+                  {isLoser && <span className="chat-mini-loser">{text.room.playerListLoserBadge}</span>}
+                  {msg.spectatorOnly && <span className="chat-mini-spec">{text.room.chatSpectatorBadge}</span>}
+                </span>
+                <span className="chat-toast-text">{msg.text}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {open ? (
+        <section className="panel room-chat-panel" role="dialog" aria-label={text.room.chatTitle}>
+          <header className="room-chat-header">
+            <div className="room-chat-title-group">
+              <ChatBubbleIcon />
+              <strong>{text.room.chatTitle}</strong>
+              {isSpectatorChatMode && <span className="chat-mini-spec">{text.room.chatSpectatorBadge}</span>}
+            </div>
+            <button type="button" className="ghost-button drawer-icon-btn" onClick={onClose} aria-label={text.room.closeDrawer}>
+              ✕
+            </button>
+          </header>
+
+          {isSpectatorChatMode && (
+            <div className="room-chat-spec-banner">
+              <span>{text.room.chatSpectatorNotice}</span>
+            </div>
+          )}
+
+          <div className="room-chat-messages" ref={listRef}>
+            {messages.length === 0 ? (
+              <p className="muted room-chat-empty">{text.room.chatEmpty}</p>
+            ) : (
+              messages.map((msg) => {
+                const isSelf = msg.playerId === currentPlayerId
+                const isLoser = Boolean(room.lastLoserPlayerId && room.lastLoserPlayerId === msg.playerId)
+                const isFireLeader = Boolean(!isLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === msg.playerId)
+                return (
+                  <div
+                    key={msg.id}
+                    className={`room-chat-item ${isSelf ? 'self' : ''} ${msg.spectatorOnly ? 'spectator' : ''}`}
+                  >
+                    <div className="room-chat-item-head">
+                      <strong className={isFireLeader ? 'chat-author-fire' : isLoser ? 'chat-author-loser' : undefined}>
+                        {isFireLeader && '🔥 '}
+                        {msg.displayName}
+                      </strong>
+                      {isLoser && <span className="chat-mini-loser">{text.room.playerListLoserBadge}</span>}
+                      {msg.spectatorOnly && <span className="chat-mini-spec">{text.room.chatSpectatorBadge}</span>}
+                      <time className="room-chat-time">{formatTime(msg.sentAt)}</time>
+                    </div>
+                    <p className="room-chat-item-body">{msg.text}</p>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          <div className="room-chat-quick-bar" role="group" aria-label="Quick chat">
+            {text.room.quickChats.map((phrase) => (
+              <button
+                type="button"
+                key={phrase}
+                className="room-chat-quick-chip"
+                onClick={() => submitText(phrase)}
+              >
+                {phrase}
+              </button>
+            ))}
+          </div>
+
+          <form
+            className="room-chat-form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              submitText(draft)
+            }}
+          >
+            <input
+              ref={inputRef}
+              value={draft}
+              maxLength={160}
+              placeholder={text.room.chatPlaceholder}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+            <button type="submit" className="primary-button room-chat-send-btn" disabled={!draft.trim()}>
+              {text.room.chatSendButton}
+            </button>
+          </form>
+        </section>
+      ) : (
+        <button type="button" className="chat-fab-btn" onClick={onOpen} aria-label={text.room.chatTitle}>
+          <ChatBubbleIcon />
+          <span>{text.room.chatButton}</span>
+          {unreadCount > 0 && <span className="chat-unread-pill">{unreadCount > 9 ? '9+' : unreadCount}</span>}
+        </button>
+      )}
+    </div>
+  )
+
+  return typeof document !== 'undefined' ? createPortal(widget, document.body) : widget
+}
+
+function RoomSettingsModal({
+  room,
+  onApply,
+  onClose
+}: {
+  room: PublicRoomState
+  onApply: (deckCount: number, idleTimeoutSeconds: number, applyNow: boolean) => void
+  onClose: () => void
+}) {
+  const initialSource = room.pendingSettings ?? room.settings
+  const [deckInput, setDeckInput] = useState(() => String(initialSource.deckCount))
+  const [timerInput, setTimerInput] = useState(() => String(initialSource.idleTimeoutSeconds))
+
+  useEffect(() => {
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [onClose])
+
+  const parsedDeck = Math.round(Number(deckInput))
+  const parsedTimer = Math.round(Number(timerInput))
+  const validDeck = Number.isInteger(parsedDeck) && parsedDeck >= 1 && parsedDeck <= 60
+  const validTimer = Number.isInteger(parsedTimer) && parsedTimer >= 3 && parsedTimer <= 300
+  const isValid = validDeck && validTimer
+  const onlineCount = room.players.filter((player) => player.online).length
+  const canReloadNow = isValid && onlineCount >= 2
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="panel modal-card room-settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="room-settings-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="drawer-header">
+          <div>
+            <p className="eyebrow">{room.displayName}</p>
+            <h3 id="room-settings-title">{text.room.roomConfigTitle}</h3>
+          </div>
+          <button type="button" className="ghost-button drawer-icon-btn" onClick={onClose} aria-label={text.room.closeDrawer}>
+            ✕
+          </button>
+        </div>
+
+        <p className="muted room-settings-desc">{text.room.roomConfigDesc}</p>
+
+        <div className="room-settings-status-row">
+          <span className="room-settings-current-pill">
+            {text.room.roomConfigCurrent(room.settings.deckCount, room.settings.idleTimeoutSeconds)}
+          </span>
+          {room.pendingSettings && (
+            <span className="room-pending-chip">
+              {text.room.roomConfigPendingBadge(room.pendingSettings.deckCount, room.pendingSettings.idleTimeoutSeconds)}
+            </span>
+          )}
+        </div>
+
+        <div className="room-settings-fields">
+          <div className="room-settings-field-group">
+            <label htmlFor="room-config-decks">{text.room.roomConfigDeckLabel}</label>
+            <input
+              id="room-config-decks"
+              type="number"
+              min={1}
+              max={60}
+              value={deckInput}
+              onChange={(event) => setDeckInput(event.target.value)}
+            />
+            <div className="room-settings-presets">
+              {[1, 2, 3, 4].map((preset) => (
+                <button
+                  type="button"
+                  key={preset}
+                  className={`room-preset-chip ${parsedDeck === preset ? 'active' : ''}`}
+                  onClick={() => setDeckInput(String(preset))}
+                >
+                  {preset} Deck
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="room-settings-field-group">
+            <label htmlFor="room-config-timer">{text.room.roomConfigTimerLabel}</label>
+            <input
+              id="room-config-timer"
+              type="number"
+              min={3}
+              max={300}
+              value={timerInput}
+              onChange={(event) => setTimerInput(event.target.value)}
+            />
+            <div className="room-settings-presets">
+              {[10, 15, 20, 30].map((preset) => (
+                <button
+                  type="button"
+                  key={preset}
+                  className={`room-preset-chip ${parsedTimer === preset ? 'active' : ''}`}
+                  onClick={() => setTimerInput(String(preset))}
+                >
+                  {preset}s
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {onlineCount < 2 && (
+          <p className="room-settings-hint">{text.room.roomConfigNeedTwoPlayers}</p>
+        )}
+
+        <div className="modal-actions room-settings-actions">
+          <button
+            type="button"
+            className="ghost-button"
+            disabled={!isValid}
+            onClick={() => {
+              if (isValid) onApply(parsedDeck, parsedTimer, false)
+            }}
+          >
+            {text.room.roomConfigNextGameButton}
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={!canReloadNow}
+            onClick={() => {
+              if (canReloadNow) onApply(parsedDeck, parsedTimer, true)
+            }}
+          >
+            {text.room.roomConfigReloadNowButton}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function LeaderboardDrawer({ roomName, leaderboard, onRefresh, onClose }: { roomName: string; leaderboard: LeaderboardEntry[]; onRefresh: () => void; onClose: () => void }) {
@@ -2967,7 +3720,7 @@ function SoundboardUploadPage({
       const result = await decodeAudioFile(selectedFile)
       setDecoded(result)
       setTrimStart(0)
-      setTrimEnd(Number(Math.min(5, result.duration).toFixed(1)))
+      setTrimEnd(Number(Math.min(10, result.duration).toFixed(1)))
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Gagal membaca file audio')
     }
@@ -2979,7 +3732,7 @@ function SoundboardUploadPage({
     const minLen = Math.min(0.2, decoded.duration)
     const nextStart = Number(Math.max(0, Math.min(decoded.duration - minLen, rawStart)).toFixed(1))
     let nextEnd = trimEnd
-    if (nextEnd - nextStart > 5) nextEnd = Number(Math.min(decoded.duration, nextStart + 5).toFixed(1))
+    if (nextEnd - nextStart > 10) nextEnd = Number(Math.min(decoded.duration, nextStart + 10).toFixed(1))
     if (nextEnd - nextStart < minLen) nextEnd = Number(Math.min(decoded.duration, nextStart + minLen).toFixed(1))
     setTrimStart(nextStart)
     setTrimEnd(nextEnd)
@@ -2991,7 +3744,7 @@ function SoundboardUploadPage({
     const minLen = Math.min(0.2, decoded.duration)
     const nextEnd = Number(Math.min(decoded.duration, Math.max(minLen, rawEnd)).toFixed(1))
     let nextStart = trimStart
-    if (nextEnd - nextStart > 5) nextStart = Number(Math.max(0, nextEnd - 5).toFixed(1))
+    if (nextEnd - nextStart > 10) nextStart = Number(Math.max(0, nextEnd - 10).toFixed(1))
     if (nextEnd - nextStart < minLen) nextStart = Number(Math.max(0, nextEnd - minLen).toFixed(1))
     setTrimStart(nextStart)
     setTrimEnd(nextEnd)
@@ -3000,7 +3753,7 @@ function SoundboardUploadPage({
   function jumpToRatio(ratio: number) {
     if (!decoded) return
     stopPreview()
-    const currentLen = Math.min(5, Math.max(0.2, trimEnd - trimStart))
+    const currentLen = Math.min(10, Math.max(0.2, trimEnd - trimStart))
     const maxStart = Math.max(0, decoded.duration - currentLen)
     const nextStart = Number(Math.min(maxStart, Math.max(0, ratio * decoded.duration)).toFixed(1))
     const nextEnd = Number(Math.min(decoded.duration, nextStart + currentLen).toFixed(1))
@@ -3024,16 +3777,16 @@ function SoundboardUploadPage({
   const clipDuration = Math.max(0, Number((trimEnd - trimStart).toFixed(1)))
 
   async function handleUpload() {
-    if (!file || !decoded || !name.trim() || clipDuration <= 0 || clipDuration > 5) return
+    if (!file || !decoded || !name.trim() || clipDuration <= 0 || clipDuration > 10) return
     stopPreview()
     setUploading(true)
     setUploadError('')
     try {
       const isUntrimmedOriginal =
-        decoded.duration <= 5 &&
+        decoded.duration <= 10 &&
         trimStart === 0 &&
         Math.abs(trimEnd - decoded.duration) < 0.08 &&
-        file.size <= 1024 * 1024
+        file.size <= 2 * 1024 * 1024
 
       let bytes: Uint8Array
       let mimeType: string
@@ -3115,8 +3868,8 @@ function SoundboardUploadPage({
           </label>
           {decoded && (
             <div className="trim-editor">
-              <p className={`duration-status ${decoded.duration > 5 ? 'trim-needed' : 'valid'}`}>
-                {decoded.duration > 5 ? text.room.soundTrimNotice(decoded.duration) : text.room.soundDetectedDuration(decoded.duration)}
+              <p className={`duration-status ${decoded.duration > 10 ? 'trim-needed' : 'valid'}`}>
+                {decoded.duration > 10 ? text.room.soundTrimNotice(decoded.duration) : text.room.soundDetectedDuration(decoded.duration)}
               </p>
               <div className="waveform" role="group" aria-label={text.room.soundTrimHint}>
                 {decoded.peaks.map((peak, index) => {
@@ -3159,7 +3912,7 @@ function SoundboardUploadPage({
                   />
                 </label>
               </div>
-              <p className={`duration-status ${clipDuration > 5 ? 'invalid' : 'valid'}`}>
+              <p className={`duration-status ${clipDuration > 10 ? 'invalid' : 'valid'}`}>
                 {text.room.soundTrimRangeLabel(trimStart, trimEnd, clipDuration)}
               </p>
               <div className="volume-control">
@@ -3188,7 +3941,7 @@ function SoundboardUploadPage({
             <button
               type="button"
               className="primary-button"
-              disabled={uploading || !file || !decoded || !name.trim() || clipDuration <= 0 || clipDuration > 5}
+              disabled={uploading || !file || !decoded || !name.trim() || clipDuration <= 0 || clipDuration > 10}
               onClick={() => void handleUpload()}
             >
               {uploading ? text.room.soundUploading : text.room.soundUploadButton}

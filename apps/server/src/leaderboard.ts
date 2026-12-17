@@ -15,7 +15,7 @@ export class LeaderboardStore {
   private readonly database: Database
 
   constructor(path = process.env.POKERAN_DB ?? 'data/pokeran.sqlite') {
-    mkdirSync(dirname(path), { recursive: true })
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
     this.database = new Database(path)
     this.database.run('PRAGMA journal_mode = WAL')
     this.database.run(`
@@ -107,5 +107,23 @@ export class LeaderboardStore {
       GROUP BY roster.player_id, roster.display_name
       ORDER BY wins DESC, losses ASC, displayName ASC
     `).all(roomId) as LeaderboardEntry[]
+  }
+
+  deleteRoom(roomId: string): void {
+    const deleteResults = this.database.prepare('DELETE FROM round_results WHERE room_id = ?')
+    const deletePlayers = this.database.prepare('DELETE FROM room_players WHERE room_id = ?')
+    const transaction = this.database.transaction(() => {
+      deleteResults.run(roomId)
+      deletePlayers.run(roomId)
+    })
+    transaction()
+  }
+
+  deleteAllRooms(): void {
+    const transaction = this.database.transaction(() => {
+      this.database.run('DELETE FROM round_results')
+      this.database.run('DELETE FROM room_players')
+    })
+    transaction()
   }
 }
