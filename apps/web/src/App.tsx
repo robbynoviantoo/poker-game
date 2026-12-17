@@ -1603,7 +1603,7 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStar
     return () => window.removeEventListener('keydown', handleKey)
   }, [onClose])
 
-  return (
+  const modal = (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="panel modal-card round-result-modal" role="dialog" aria-modal="true" aria-labelledby="round-loser-title" onClick={(event) => event.stopPropagation()}>
         <p className="eyebrow">{text.room.roundLoserModalEyebrow(round.roundNumber)}</p>
@@ -1625,6 +1625,8 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStar
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' ? createPortal(modal, document.body) : modal
 }
 
 function RoundHandsReveal({ room, currentPlayerId, compact = false }: { room: PublicRoomState; currentPlayerId: string; compact?: boolean }) {

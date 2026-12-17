@@ -3098,10 +3098,16 @@ input:focus {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 40;
-  display: grid;
-  place-items: center;
-  padding: 20px;
+  width: 100%;
+  height: 100dvh;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  overflow-y: auto;
+  box-sizing: border-box;
   background: rgba(7, 13, 16, .76);
   backdrop-filter: blur(6px);
   animation: modalFade .18s ease;
@@ -3109,6 +3115,10 @@ input:focus {
 
 .modal-card {
   width: min(440px, 100%);
+  min-width: 0;
+  max-width: 100%;
+  margin: auto;
+  box-sizing: border-box;
   text-align: center;
   border-color: rgba(183, 79, 75, .55);
   box-shadow: 0 28px 90px rgba(0, 0, 0, .55);
@@ -3842,15 +3852,17 @@ input:focus {
 
 .bomb-explosion-overlay {
   position: fixed;
-  top: 0;
-  left: 0;
-  width: 100vw;
+  inset: 0;
+  width: 100%;
   height: 100vh;
   height: 100dvh;
   z-index: 120;
   pointer-events: none;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
+  padding: 16px;
+  box-sizing: border-box;
   overflow: hidden;
   animation: bombOverlayLifetime 3.15s ease forwards;
 }
@@ -3882,17 +3894,19 @@ input:focus {
   inset: 0;
   width: 100%;
   height: 100%;
-  display: grid;
-  place-items: center;
+  overflow: hidden;
   animation: bombCameraShake .68s cubic-bezier(.36, .07, .19, .97) .36s;
 }
 
 .bomb-explosion-svg {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
   width: max(100vw, 123.1vh);
   width: max(100vw, 123.1dvh);
   height: 100vh;
   height: 100dvh;
-  flex-shrink: 0;
   overflow: visible;
 }
 
@@ -3947,13 +3961,16 @@ input:focus {
 }
 
 .bomb-blast-callout {
-  position: absolute;
+  position: relative;
   z-index: 2;
+  width: min(540px, 100%);
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0 auto;
   display: grid;
   justify-items: center;
   gap: 8px;
   padding: 20px 32px;
-  max-width: min(540px, 92vw);
   border-radius: 22px;
   border: 2px solid rgba(255, 166, 94, .88);
   background: linear-gradient(145deg, rgba(38, 13, 14, .94) 0%, rgba(19, 10, 12, .96) 100%);
@@ -3993,7 +4010,9 @@ input:focus {
 
 .bomb-blast-cards {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
+  max-width: 100%;
   gap: 8px;
   margin-top: 6px;
 }
@@ -4112,7 +4131,8 @@ input:focus {
 /* Round-End All Dealt Cards Reveal */
 .modal-card.round-result-modal {
   width: min(720px, 100%);
-  max-height: min(88vh, 800px);
+  max-width: 100%;
+  max-height: calc(100dvh - 32px);
   overflow-y: auto;
 }
 
@@ -5505,6 +5525,11 @@ input:focus {
     font-size: .86rem;
     flex-shrink: 0;
   }
+
+  .bomb-explosion-svg {
+    width: min(145vw, 118dvh);
+    height: min(118vw, 96dvh);
+  }
 }
 
 @media (max-width: 520px) {
@@ -5523,20 +5548,44 @@ input:focus {
     padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
 
-  .modal-card {
-    padding: 18px 16px;
-    max-height: calc(100dvh - 24px);
+  .modal-card,
+  .modal-card.round-result-modal {
+    width: 100%;
+    max-width: 100%;
+    padding: 18px 14px;
+    max-height: calc(100dvh - 24px - env(safe-area-inset-bottom));
     overflow-y: auto;
+  }
+
+  .modal-card h2 {
+    font-size: 1.5rem;
+  }
+
+  .modal-winners {
+    text-align: center;
   }
 
   .modal-actions button {
     min-height: 44px;
   }
 
-  .warisan-resolved-card,
-  .bomb-blast-callout {
+  .warisan-resolved-card {
     padding: 14px 16px;
     max-width: calc(100vw - 24px);
+  }
+
+  .bomb-blast-callout {
+    width: 100%;
+    max-width: 100%;
+    padding: 16px 14px;
+  }
+
+  .bomb-blast-cards {
+    gap: 4px;
+  }
+
+  .bomb-blast-card {
+    transform: scale(.78);
   }
 }
 

@@ -30,3 +30,44 @@ Opsional: atur `VITE_WS_HOST` atau `VITE_WS_PORT` bila server WebSocket berjalan
 - `plans`: dokumen rancangan produk.
 
 State room aktif disimpan di memori. Hasil ronde disimpan di `data/pokeran.sqlite`.
+
+## Deploy & Update via Kiri
+
+### 1. Persiapan CLI & Daemon Kiri
+
+```bash
+export PATH="$PATH:$HOME/.kiri/bin"
+kiri start
+```
+
+### 2. Update setelah `git pull` (Build Ulang Image)
+
+Setiap kali ada perubahan baru dari repository:
+
+```bash
+git pull origin main
+kiri build -t pokeran . && kiri rm -f pokeran && kiri run -d --name pokeran --restart unless-stopped -p 3000:3000 -v pokeran-data:/app/data pokeran
+```
+
+Volume `pokeran-data` mempertahankan database leaderboard & soundboard agar tidak hilang saat container dibuat ulang.
+
+### 3. Verifikasi Container
+
+```bash
+kiri ps
+curl -fsS http://localhost:3000/health
+```
+
+### 4. Bagikan ke Internet (`kiri share`)
+
+```bash
+# Login sekali saja jika belum
+kiri share login
+
+# Share dengan URL acak
+kiri share 3000
+
+# Atau ajukan custom subdomain *.runkiri.cloud
+kiri share reserve pokeran
+kiri share 3000 pokeran
+```
