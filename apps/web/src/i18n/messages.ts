@@ -26,6 +26,7 @@ export const messages = {
       deckCount: 'Jumlah Kartu (Set)',
       idleTimeout: 'Batas Giliran (detik)',
       loseOnLastCardTwo: 'Kalah jika poker dikeluarkan terakhir',
+      hostSpectatorMode: 'Mode Layar TV / Penonton (Host tidak ikut main, tanpa tampilkan kartu pemain)',
       createButton: 'Buat Room',
       joinCode: 'Kode Room',
       joinCodePlaceholder: '123456',
@@ -262,6 +263,13 @@ export const messages = {
       finished: 'Menang',
       winnerRound: (names: string) => `Pemenang ronde: ${names}`,
       youWonRound: (place: number) => `Anda menang${place > 0 ? ` (#${place})` : ''}!`,
+      tvHostStatus: 'Host · Layar TV',
+      tvSeatBadge: 'Layar TV',
+      tvModeBanner: 'Mode Layar TV · Penonton (tanpa kartu tangan)',
+      switchToTvModeButton: 'Pindah ke Mode TV',
+      joinAsPlayerButton: 'Ikut Bermain',
+      tvLobbyNotice: 'Anda sedang dalam Mode Layar TV (tidak ikut bermain & tidak menampilkan kartu pemain). Minimal 2 pemain lain diperlukan untuk memulai.',
+      tvMenuActiveTag: 'Aktif',
       editNameLabel: 'Nama Pemain (In-Game)',
       editNameHint: 'Ubah nama pemain',
       saveNameButton: 'Simpan Nama',
@@ -270,6 +278,17 @@ export const messages = {
     leaderboard: {
       wins: (count: number) => `${count} menang`,
       losses: (count: number) => `${count} kalah`
+    },
+    loader: {
+      eyebrow: 'MEMUAT RESOURCE GAME',
+      title: 'Pokeran',
+      stageVisuals: 'Menyiapkan kartu & efek visual...',
+      stageVoices: 'Mengunduh paket suara kartu...',
+      stageAudio: 'Mengunduh musik & soundboard...',
+      stageReady: 'Semua aset siap!',
+      fromCacheNote: 'Memuat instan dari cache perangkat...',
+      skipButton: 'Masuk Sekarang',
+      assetCount: (loaded: number, total: number, mb: string) => `${loaded}/${total} aset (${mb} MB)`
     }
   },
   en: {
@@ -295,6 +314,7 @@ export const messages = {
       deckCount: 'Deck count',
       idleTimeout: 'Idle limit (seconds)',
       loseOnLastCardTwo: 'Lose when 2 is the last card',
+      hostSpectatorMode: 'TV / Spectator Mode (Host watches without playing or showing player hands)',
       createButton: 'Create room',
       joinCode: 'Room code',
       joinCodePlaceholder: '123456',
@@ -531,6 +551,13 @@ export const messages = {
       finished: 'Winner',
       winnerRound: (names: string) => `Round winner: ${names}`,
       youWonRound: (place: number) => `You won${place > 0 ? ` (#${place})` : ''}!`,
+      tvHostStatus: 'Host · TV Screen',
+      tvSeatBadge: 'TV Screen',
+      tvModeBanner: 'TV Spectator Mode (no player hands shown)',
+      switchToTvModeButton: 'Switch to TV Mode',
+      joinAsPlayerButton: 'Join as Player',
+      tvLobbyNotice: 'You are in TV Spectator Mode (not playing & no player hands shown). At least 2 other players are required to start.',
+      tvMenuActiveTag: 'Active',
       editNameLabel: 'Player Name (In-Game)',
       editNameHint: 'Edit player name',
       saveNameButton: 'Save Name',
@@ -539,6 +566,17 @@ export const messages = {
     leaderboard: {
       wins: (count: number) => `${count} wins`,
       losses: (count: number) => `${count} losses`
+    },
+    loader: {
+      eyebrow: 'LOADING GAME RESOURCES',
+      title: 'Pokeran',
+      stageVisuals: 'Loading cards & visual effects...',
+      stageVoices: 'Downloading card voice pack...',
+      stageAudio: 'Downloading music & soundboard...',
+      stageReady: 'All assets ready!',
+      fromCacheNote: 'Loading instantly from device cache...',
+      skipButton: 'Enter Now',
+      assetCount: (loaded: number, total: number, mb: string) => `${loaded}/${total} assets (${mb} MB)`
     }
   }
 } as const

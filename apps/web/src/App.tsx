@@ -1,7 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { findFirstBombIds, getBeatingCardIds, hasBomb, sortHand, type Card, type InheritanceResult, type PrivateRoomState, type PublicRoomState, type RoomChatMessage, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
+import {
+  getPreloadedAssetObjectUrl,
+  isGameBundleCached,
+  preloadGameResources,
+  preloadSoundboardUrls,
+  type GameAssetProgress
+} from './assets/gameAssets.ts'
 import {
   announceCardCombination,
   decodeAudioFile,
@@ -108,6 +115,7 @@ export default function App() {
   const [deckCount, setDeckCount] = useState('0')
   const [idleTimeoutSeconds, setIdleTimeoutSeconds] = useState('0')
   const [loseOnLastCardTwo, setLoseOnLastCardTwo] = useState(true)
+  const [hostSpectator, setHostSpectator] = useState(false)
   const [selectedCards, setSelectedCards] = useState<string[]>([])
   const [queuedSkip, setQueuedSkip] = useState(false)
   const [now, setNow] = useState(() => Date.now())
@@ -136,6 +144,19 @@ export default function App() {
   const [unreadChatCount, setUnreadChatCount] = useState(0)
   const [chatPopups, setChatPopups] = useState<RoomChatMessage[]>([])
   const [seatChatBubbles, setSeatChatBubbles] = useState<Record<string, RoomChatMessage>>({})
+  const [assetProgress, setAssetProgress] = useState<GameAssetProgress>(() => {
+    const cached = isGameBundleCached()
+    return {
+      loaded: cached ? 1 : 0,
+      total: cached ? 1 : 113,
+      loadedBytes: 0,
+      percent: cached ? 100 : 0,
+      stage: cached ? 'ready' : 'visuals',
+      done: cached,
+      fromCache: cached
+    }
+  })
+  const [loaderDismissed, setLoaderDismissed] = useState(() => isGameBundleCached())
   const apiBaseUrl = useMemo(() => getApiBaseUrl(), [])
   const roomRef = useRef<PrivateRoomState | null>(null)
   roomRef.current = room
@@ -147,6 +168,8 @@ export default function App() {
   const mutedSoundboardIdsRef = useRef<string[]>([])
   mutedSoundboardIdsRef.current = mutedSoundboardIds
   const lastSoundboardPlayerIdRef = useRef<string | null>(null)
+  const optimisticSoundboardRef = useRef<{ clipId: string; at: number } | null>(null)
+  const optimisticPlaySoundAtRef = useRef<number>(0)
   const lastTurnSplashKeyRef = useRef<string | null>(null)
   const animatedRoundsRef = useRef<Set<string>>(new Set())
   const lastWarnedTurnRef = useRef<string | null>(null)
@@ -175,6 +198,18 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    void preloadGameResources(apiBaseUrl, (progress) => {
+      setAssetProgress(progress)
+    })
+  }, [apiBaseUrl])
+
+  useEffect(() => {
+    if (!assetProgress.done || loaderDismissed) return
+    const timer = window.setTimeout(() => setLoaderDismissed(true), 260)
+    return () => window.clearTimeout(timer)
+  }, [assetProgress.done, loaderDismissed])
+
+  useEffect(() => {
     fetch(`${apiBaseUrl}/api/soundboard`)
       .then((res) => (res.ok ? res.json() : []))
       .then((list: SoundboardClip[]) => {
@@ -182,6 +217,11 @@ export default function App() {
       })
       .catch(() => {})
   }, [apiBaseUrl])
+
+  useEffect(() => {
+    if (soundboardClips.length === 0) return
+    preloadSoundboardUrls(soundboardClips.map((clip) => `${apiBaseUrl}/api/soundboard/${clip.id}/audio`))
+  }, [apiBaseUrl, soundboardClips])
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 250)
@@ -352,10 +392,23 @@ export default function App() {
             driftX
           }
           if (message.type === 'roomSoundboard' && item.clipId && !mutedSoundboardIdsRef.current.includes(item.playerId)) {
-            const audioUrl = `${apiBaseUrl}/api/soundboard/${item.clipId}/audio`
-            const clipMeta = soundboardClipsRef.current.find((clip) => clip.id === item.clipId)
+            const selfId = roomRef.current?.playerId ?? ''
+            const pendingOptimistic = optimisticSoundboardRef.current
+            const isOptimisticDuplicate = Boolean(
+              selfId
+              && item.playerId === selfId
+              && pendingOptimistic
+              && pendingOptimistic.clipId === item.clipId
+              && Date.now() - pendingOptimistic.at < 2000
+            )
             lastSoundboardPlayerIdRef.current = item.playerId
-            void playSoundboardClip(item.clipId, audioUrl, clipMeta?.volumePercent ?? 100)
+            if (isOptimisticDuplicate) {
+              optimisticSoundboardRef.current = null
+            } else {
+              const audioUrl = `${apiBaseUrl}/api/soundboard/${item.clipId}/audio`
+              const clipMeta = soundboardClipsRef.current.find((clip) => clip.id === item.clipId)
+              void playSoundboardClip(item.clipId, audioUrl, clipMeta?.volumePercent ?? 100)
+            }
           }
           setFloatingReactions((prev) => [...prev.slice(-14), reaction])
           window.setTimeout(() => {
@@ -422,7 +475,7 @@ export default function App() {
   function createRoom() {
     if (!playerName.trim()) return setError(text.errors.playerNameRequired)
     leavingJoinCodeRef.current = null
-    send('createRoom', { playerName, deckCount: Number(deckCount || 0), idleTimeoutSeconds: Number(idleTimeoutSeconds || 0), loseOnLastCardTwo })
+    send('createRoom', { playerName, deckCount: Number(deckCount || 0), idleTimeoutSeconds: Number(idleTimeoutSeconds || 0), loseOnLastCardTwo, hostSpectator })
   }
 
   function joinRoom(roomCode = joinCode) {
@@ -475,6 +528,7 @@ export default function App() {
   const publicRoom = room?.public
   const currentPlayer = publicRoom?.players.find((player) => player.playerId === room?.playerId)
   const isHost = currentPlayer?.isHost ?? false
+  const isHostSpectator = Boolean(currentPlayer?.spectatorOnly)
   const isPaused = Boolean(publicRoom?.round?.paused)
   const isLoser = publicRoom?.round?.loserPlayerId === room?.playerId
   const canStartNextRound = Boolean(isLoser || isHost)
@@ -483,22 +537,24 @@ export default function App() {
   const bombWindowKey = inBombWindow && publicRoom?.round?.bombWindowDeadline
     ? `${publicRoom.roomId}:${publicRoom.round.roundNumber}:${publicRoom.round.bombWindowDeadline}`
     : null
-  const isTurn = !isPaused && publicRoom?.round?.activePlayerId === room?.playerId && !inBombWindow && !inInheritance
+  const isTurn = !isHostSpectator && !isPaused && publicRoom?.round?.activePlayerId === room?.playerId && !inBombWindow && !inInheritance
   const hasSubmittedInheritance = Boolean(room?.playerId && publicRoom?.round?.inheritanceSubmittedIds?.includes(room.playerId))
   const hasPassedInheritance = Boolean(room?.playerId && publicRoom?.round?.inheritancePassedIds?.includes(room.playerId))
   const canSetorInheritance = Boolean(
-    !isPaused
+    !isHostSpectator
+    && !isPaused
     && inInheritance
     && currentPlayer?.roundStatus === 'active'
     && publicRoom?.round?.leadPlayerId !== room?.playerId
     && !hasSubmittedInheritance
     && !hasPassedInheritance
   )
-  const canBombNow = Boolean(!isPaused && inBombWindow && currentPlayer?.roundStatus === 'active' && publicRoom?.round?.leadPlayerId !== room?.playerId && hasBomb(room?.hand ?? []))
+  const canBombNow = Boolean(!isHostSpectator && !isPaused && inBombWindow && currentPlayer?.roundStatus === 'active' && publicRoom?.round?.leadPlayerId !== room?.playerId && hasBomb(room?.hand ?? []))
   const showBombPrompt = Boolean(canBombNow && bombWindowKey && declinedBombKey !== bombWindowKey)
-  const canPlay = !isPaused && ((isTurn && currentPlayer?.roundStatus === 'active') || canBombNow || canSetorInheritance)
+  const canPlay = !isHostSpectator && !isPaused && ((isTurn && currentPlayer?.roundStatus === 'active') || canBombNow || canSetorInheritance)
   const canQueueSkip = Boolean(
-    !isPaused
+    !isHostSpectator
+    && !isPaused
     && publicRoom?.status === 'inRound'
     && currentPlayer?.roundStatus === 'active'
     && !canPlay
@@ -517,7 +573,7 @@ export default function App() {
     && (publicRoom.round?.playHistory.length ?? 0) === 0
     && (publicRoom.round?.finishedOrder.length ?? 0) === 0
     && (publicRoom.round?.passedPlayerIds.length ?? 0) === 0
-    && (room?.hand.length ?? 0) > 0
+    && ((room?.hand.length ?? 0) > 0 || isHostSpectator)
   )
   const isDealing = Boolean((currentRoundKey && dealingState?.key === currentRoundKey) || willStartFreshDeal)
   const turnSplashMode = publicRoom?.round?.turnMode === 'lead' ? text.room.leadMode : text.room.respondMode
@@ -560,15 +616,17 @@ export default function App() {
     const playCount = history.length
     const playedAt = latestPlay?.playedAt ?? null
     const passedCount = round?.passedPlayerIds.length ?? 0
-    const playerTurnActive = round?.phase === 'playing' && round?.activePlayerId === room.playerId && pub.players.find((p) => p.playerId === room.playerId)?.roundStatus === 'active'
+    const selfInRoom = pub.players.find((p) => p.playerId === room.playerId)
+    const selfIsTvSpectator = Boolean(selfInRoom?.spectatorOnly)
+    const playerTurnActive = !selfIsTvSpectator && round?.phase === 'playing' && round?.activePlayerId === room.playerId && selfInRoom?.roundStatus === 'active'
 
     let triggeredFreshDeal = false
     if (roundKey && pub.status === 'inRound' && !animatedRoundsRef.current.has(roundKey)) {
       animatedRoundsRef.current.add(roundKey)
-      if (!round?.lastPlay && playCount === 0 && round?.finishedOrder.length === 0 && passedCount === 0 && room.hand.length > 0) {
+      if (!round?.lastPlay && playCount === 0 && round?.finishedOrder.length === 0 && passedCount === 0 && (room.hand.length > 0 || selfIsTvSpectator)) {
         triggeredFreshDeal = true
         setSelectedCards([])
-        setDealingState({ key: roundKey, cardCount: room.hand.length, openingTurn: Boolean(playerTurnActive), stage: 'shuffling' })
+        setDealingState({ key: roundKey, cardCount: room.hand.length > 0 ? room.hand.length : 12, openingTurn: Boolean(playerTurnActive), stage: 'shuffling' })
       }
     }
 
@@ -626,12 +684,14 @@ export default function App() {
           }, 4200)
           playPokerFireSfx()
         }
+        const usedOptimisticPlay = latestPlay.playerId === room.playerId && Date.now() - optimisticPlaySoundAtRef.current < 2000
+        if (usedOptimisticPlay) optimisticPlaySoundAtRef.current = 0
         const isOpponentPoker = isPoker && latestPlay.playerId !== room.playerId
         if (isOpponentPoker) {
           playPokerGrandSound()
-        } else if (!isPoker && !isBomb) {
+        } else if (!usedOptimisticPlay && (!isPoker && !isBomb)) {
           playCardsPlayedSound(false)
-        } else if (isPoker) {
+        } else if (!usedOptimisticPlay && isPoker) {
           playCardsPlayedSound(false)
         }
         announceCardCombination(latestPlay.combination, isBomb ? 0.02 : 0.035)
@@ -677,9 +737,9 @@ export default function App() {
         const fanfareDelay = endedByBomb
           ? getPostCardVoiceDelay(1.9, 1.48)
           : (hasNewPlay ? getPostCardVoiceDelay(0.88, 0.1) : 0.1)
-        const isLoser = round?.loserPlayerId === room.playerId
-        const isWinner = round?.finishedOrder.includes(room.playerId) || Boolean(round?.autoWinnerIds.includes(room.playerId))
-        if (isLoser || !isWinner) {
+        const isLoser = !selfIsTvSpectator && round?.loserPlayerId === room.playerId
+        const isWinner = selfIsTvSpectator || round?.finishedOrder.includes(room.playerId) || Boolean(round?.autoWinnerIds.includes(room.playerId))
+        if (!selfIsTvSpectator && (isLoser || !isWinner)) {
           playRoundLoseSound(fanfareDelay)
         } else {
           playRoundCompleteSound(true, fanfareDelay)
@@ -899,8 +959,10 @@ export default function App() {
     }
   }
 
+  let pageContent: ReactNode = null
+
   if (view === 'soundboard') {
-    return (
+    pageContent = (
       <SoundboardUploadPage
         apiBaseUrl={apiBaseUrl}
         clips={soundboardClips}
@@ -918,10 +980,8 @@ export default function App() {
         onChangeClipVolume={(clipId, vol) => void handleClipVolumeChange(clipId, vol)}
       />
     )
-  }
-
-  if (view === 'home') {
-    return (
+  } else if (view === 'home') {
+    pageContent = (
       <main className="shell home-shell">
         <section className="hero">
           <p className="eyebrow">{text.home.eyebrow}</p>
@@ -944,6 +1004,7 @@ export default function App() {
                 <label>{text.home.idleTimeout}<input type="number" min={3} max={300} value={idleTimeoutSeconds} onChange={(event) => setIdleTimeoutSeconds(event.target.value)} /></label>
               </div>
               <label className="checkbox"><input type="checkbox" checked={loseOnLastCardTwo} onChange={(event) => setLoseOnLastCardTwo(event.target.checked)} /> {text.home.loseOnLastCardTwo}</label>
+              <label className="checkbox"><input type="checkbox" checked={hostSpectator} onChange={(event) => setHostSpectator(event.target.checked)} /> {text.home.hostSpectatorMode}</label>
               <button className="primary-button" onClick={createRoom}>{text.home.createButton}</button>
             </>
           ) : (
@@ -973,13 +1034,10 @@ export default function App() {
         )}
       </main>
     )
-  }
+  } else if (publicRoom && room) {
+    const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
 
-  if (!publicRoom || !room) return null
-
-  const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
-
-  return (
+    pageContent = (
     <>
       <main className={`shell room-shell ${isInRound ? 'in-round' : ''} ${bombBlast ? 'bomb-blast-active' : ''}`}>
       <header className="topbar">
@@ -1040,11 +1098,13 @@ export default function App() {
         <Lobby
           room={publicRoom}
           isHost={isHost}
+          isHostSpectator={isHostSpectator}
           currentPlayerId={room.playerId}
           mutedSoundboardIds={mutedSoundboardIds}
           seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onStart={() => send('startRound')}
+          onToggleHostSpectator={(nextSpectator) => send('setHostSpectatorMode', { spectatorOnly: nextSpectator })}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
         />
       )}
@@ -1052,12 +1112,14 @@ export default function App() {
         <BetweenRounds
           room={publicRoom}
           isHost={isHost}
+          isHostSpectator={isHostSpectator}
           currentPlayerId={room.playerId}
           canStartNext={canStartNextRound}
           mutedSoundboardIds={mutedSoundboardIds}
           seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onStart={() => send('startRound')}
+          onToggleHostSpectator={(nextSpectator) => send('setHostSpectatorMode', { spectatorOnly: nextSpectator })}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
           leaderboard={leaderboard}
         />
@@ -1094,7 +1156,14 @@ export default function App() {
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
           onPauseResume={() => send(isPaused ? 'resumeGame' : 'pauseGame')}
           onSendEmote={(emote) => send('sendEmote', { emote })}
-          onPlaySoundboard={(clipId, clipName) => send('playSoundboard', { clipId, clipName })}
+          onPlaySoundboard={(clipId, clipName) => {
+            if (!mutedSoundboardIds.includes(room.playerId)) {
+              const clipMeta = soundboardClips.find((clip) => clip.id === clipId)
+              optimisticSoundboardRef.current = { clipId, at: Date.now() }
+              void playSoundboardClip(clipId, `${apiBaseUrl}/api/soundboard/${clipId}/audio`, clipMeta?.volumePercent ?? 100)
+            }
+            send('playSoundboard', { clipId, clipName })
+          }}
           onChangeClipVolume={(clipId, vol) => void handleClipVolumeChange(clipId, vol)}
           onDeleteSoundboard={(clipId) => void handleDeleteSoundboardItem(clipId)}
           onOpenSoundboardUpload={() => setView('soundboard')}
@@ -1107,7 +1176,15 @@ export default function App() {
             })
           }}
           onClearQueuedSkip={() => setQueuedSkip(false)}
-          onPlay={() => { setQueuedSkip(false); send('playCards', { cardIds: selectedCards }); setSelectedCards([]) }}
+          onPlay={() => {
+            setQueuedSkip(false)
+            if (selectedCards.length > 0) {
+              optimisticPlaySoundAtRef.current = Date.now()
+              playCardsPlayedSound(false)
+            }
+            send('playCards', { cardIds: selectedCards })
+            setSelectedCards([])
+          }}
           onPass={() => { setQueuedSkip(false); send('pass') }}
         />
       )}
@@ -1151,6 +1228,7 @@ export default function App() {
           room={publicRoom}
           anchorRef={burgerButtonRef}
           isHost={isHost}
+          isHostSpectator={isHostSpectator}
           isPaused={isPaused}
           inviteCopied={inviteCopied}
           unreadChatCount={unreadChatCount}
@@ -1173,6 +1251,10 @@ export default function App() {
           onTogglePause={() => {
             setRoomMenuOpen(false)
             send(isPaused ? 'resumeGame' : 'pauseGame')
+          }}
+          onToggleHostSpectator={() => {
+            setRoomMenuOpen(false)
+            send('setHostSpectatorMode', { spectatorOnly: !isHostSpectator })
           }}
           onRestartRound={() => {
             setRoomMenuOpen(false)
@@ -1248,7 +1330,7 @@ export default function App() {
         room={publicRoom}
         currentPlayerId={room.playerId}
         isSpectatorChatMode={Boolean(
-          isInRound && (currentPlayer?.roundStatus === 'finished' || currentPlayer?.roundStatus === 'autoWinner')
+          isInRound && !isHostSpectator && (currentPlayer?.roundStatus === 'finished' || currentPlayer?.roundStatus === 'autoWinner')
         )}
         messages={chatMessages}
         popups={chatPopups}
@@ -1262,7 +1344,7 @@ export default function App() {
         onClose={() => setChatOpen(false)}
         onSendMessage={(msgText) => send('sendChat', { text: msgText })}
       />
-      {isInRound && currentPlayer?.afk && currentPlayer.roundStatus === 'active' && !isPaused && (
+      {isInRound && !isHostSpectator && currentPlayer?.afk && currentPlayer.roundStatus === 'active' && !isPaused && (
         <div className="afk-confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="afk-confirm-title">
           <div className="panel afk-confirm-card">
             <span className="afk-blink-badge">
@@ -1278,6 +1360,69 @@ export default function App() {
         </div>
       )}
     </>
+    )
+  }
+
+  return (
+    <>
+      {pageContent}
+      {!loaderDismissed && (
+        <GameLoadingOverlay
+          progress={assetProgress}
+          onSkip={() => {
+            unlockAudio()
+            setLoaderDismissed(true)
+          }}
+        />
+      )}
+    </>
+  )
+}
+
+function GameLoadingOverlay({
+  progress,
+  onSkip
+}: {
+  progress: GameAssetProgress
+  onSkip: () => void
+}) {
+  const stageText = progress.stage === 'ready'
+    ? text.loader.stageReady
+    : progress.stage === 'voices'
+      ? text.loader.stageVoices
+      : progress.stage === 'audio'
+        ? text.loader.stageAudio
+        : text.loader.stageVisuals
+  const loadedMb = (progress.loadedBytes / (1024 * 1024)).toFixed(2)
+
+  return (
+    <div className="game-loader-overlay" role="status" aria-live="polite">
+      <div className="game-loader-card">
+        <div className="game-loader-emblem" aria-hidden="true">
+          <span>♠</span>
+          <span>♥</span>
+          <span>♦</span>
+          <span>♣</span>
+        </div>
+        <p className="eyebrow game-loader-eyebrow">{text.loader.eyebrow}</p>
+        <h1 className="game-loader-title">
+          Poker<span>an</span>
+        </h1>
+        <p className="game-loader-stage">
+          {progress.fromCache && progress.loaded > 0 ? text.loader.fromCacheNote : stageText}
+        </p>
+        <div className="game-loader-bar-track" aria-hidden="true">
+          <div className="game-loader-bar-fill" style={{ width: `${progress.percent}%` }} />
+        </div>
+        <div className="game-loader-telemetry">
+          <span>{text.loader.assetCount(progress.loaded, progress.total, loadedMb)}</span>
+          <strong>{progress.percent}%</strong>
+        </div>
+        <button type="button" className="ghost-button game-loader-skip" onClick={onSkip}>
+          {text.loader.skipButton}
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -1303,20 +1448,24 @@ function SpeakerIcon({ muted = false }: { muted?: boolean }) {
 function Lobby({
   room,
   isHost,
+  isHostSpectator,
   currentPlayerId,
   mutedSoundboardIds,
   seatChatBubbles,
   onToggleMuteSoundboard,
   onStart,
+  onToggleHostSpectator,
   onKickPlayer
 }: {
   room: PublicRoomState
   isHost: boolean
+  isHostSpectator: boolean
   currentPlayerId: string
   mutedSoundboardIds: string[]
   seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard: (playerId: string) => void
   onStart: () => void
+  onToggleHostSpectator: (spectatorOnly: boolean) => void
   onKickPlayer: (playerId: string) => void
 }) {
   return (
@@ -1325,7 +1474,21 @@ function Lobby({
         <p className="eyebrow">{text.room.lobbyEyebrow}</p>
         <h1>{text.room.lobbyTitle}</h1>
         <p>{text.room.lobbyDescription}</p>
-        {isHost && <button className="primary-button" onClick={onStart}>{text.room.shuffleStart}</button>}
+        {isHost && isHostSpectator && (
+          <p className="tv-mode-note">{text.room.tvLobbyNotice}</p>
+        )}
+        {isHost && (
+          <div className="welcome-actions">
+            <button className="primary-button" onClick={onStart}>{text.room.shuffleStart}</button>
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => onToggleHostSpectator(!isHostSpectator)}
+            >
+              {isHostSpectator ? text.room.joinAsPlayerButton : text.room.switchToTvModeButton}
+            </button>
+          </div>
+        )}
       </div>
       <SeatGrid room={room} canKick={isHost} currentPlayerId={currentPlayerId} mutedSoundboardIds={mutedSoundboardIds} seatChatBubbles={seatChatBubbles} onToggleMuteSoundboard={onToggleMuteSoundboard} onKickPlayer={onKickPlayer} />
     </section>
@@ -1335,23 +1498,27 @@ function Lobby({
 function BetweenRounds({
   room,
   isHost,
+  isHostSpectator,
   currentPlayerId,
   canStartNext,
   mutedSoundboardIds,
   seatChatBubbles,
   onToggleMuteSoundboard,
   onStart,
+  onToggleHostSpectator,
   onKickPlayer,
   leaderboard
 }: {
   room: PublicRoomState
   isHost: boolean
+  isHostSpectator: boolean
   currentPlayerId: string
   canStartNext: boolean
   mutedSoundboardIds: string[]
   seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard: (playerId: string) => void
   onStart: () => void
+  onToggleHostSpectator: (spectatorOnly: boolean) => void
   onKickPlayer: (playerId: string) => void
   leaderboard: LeaderboardEntry[]
 }) {
@@ -1382,7 +1549,21 @@ function BetweenRounds({
         )}
         {resultNotice && <p className={`round-result-note ${round?.winnerReason === 'bombed' ? 'bombed' : ''}`}>{resultNotice}</p>}
         <p>{text.room.roundCompleteDescription}</p>
-        {canStartNext ? <button className="primary-button" onClick={onStart}>{text.room.nextRoundButton}</button> : <p className="muted">{text.room.waitingHostRestart}</p>}
+        {isHost && isHostSpectator && (
+          <p className="tv-mode-note">{text.room.tvLobbyNotice}</p>
+        )}
+        <div className="welcome-actions">
+          {canStartNext ? <button className="primary-button" onClick={onStart}>{text.room.nextRoundButton}</button> : <p className="muted">{text.room.waitingHostRestart}</p>}
+          {isHost && (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => onToggleHostSpectator(!isHostSpectator)}
+            >
+              {isHostSpectator ? text.room.joinAsPlayerButton : text.room.switchToTvModeButton}
+            </button>
+          )}
+        </div>
       </div>
       <div className="panel">
         <h3>{text.room.leaderboardTitle}</h3>
@@ -1863,34 +2044,37 @@ function SeatGrid({
   return (
     <div className="seat-grid">
       {room.players.map((player) => {
-        const isCurrentTurn = activePlayerId === player.playerId
-        const isWinner = inRound && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
+        const isTvSeat = Boolean(player.spectatorOnly)
+        const isCurrentTurn = !isTvSeat && activePlayerId === player.playerId
+        const isWinner = !isTvSeat && inRound && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
         const place = isWinner ? winners.indexOf(player.playerId) + 1 : 0
         const canKickTarget = Boolean(canKick && onKickPlayer && player.playerId !== currentPlayerId)
         const isSelf = player.playerId === currentPlayerId
         const isSoundMutedByMe = mutedSoundboardIds.includes(player.playerId)
-        const isAfk = inRound && Boolean(player.afk) && !isWinner && player.roundStatus === 'active'
-        const isLastLoser = Boolean(room.lastLoserPlayerId && room.lastLoserPlayerId === player.playerId)
-        const isTopLeader = Boolean(!isLastLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === player.playerId)
+        const isAfk = !isTvSeat && inRound && Boolean(player.afk) && !isWinner && player.roundStatus === 'active'
+        const isLastLoser = Boolean(!isTvSeat && room.lastLoserPlayerId && room.lastLoserPlayerId === player.playerId)
+        const isTopLeader = Boolean(!isTvSeat && !isLastLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === player.playerId)
         const activeChatBubble = seatChatBubbles?.[player.playerId]
         const isConfirmingKick = confirmKickId === player.playerId
-        const statusLabel = isAfk
-          ? text.room.afkStatus
-          : inRound && player.roundStatus === 'autoWinner'
-            ? text.room.autoWin
-            : inRound && player.roundStatus === 'finished'
-              ? text.room.finished
-              : inRound && player.roundStatus === 'waiting'
-                ? text.room.waitingStatus
-                : player.isHost
-                  ? text.room.host
-                  : player.online
-                    ? text.room.online
-                    : text.room.offline
+        const statusLabel = isTvSeat
+          ? text.room.tvHostStatus
+          : isAfk
+            ? text.room.afkStatus
+            : inRound && player.roundStatus === 'autoWinner'
+              ? text.room.autoWin
+              : inRound && player.roundStatus === 'finished'
+                ? text.room.finished
+                : inRound && player.roundStatus === 'waiting'
+                  ? text.room.waitingStatus
+                  : player.isHost
+                    ? text.room.host
+                    : player.online
+                      ? text.room.online
+                      : text.room.offline
         return (
           <div className="seat-card-wrap" key={player.playerId}>
             <article
-              className={`seat-card ${player.isHost ? 'host' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''} ${isTopLeader ? 'top-leader' : ''} ${isLastLoser ? 'last-loser' : ''}`}
+              className={`seat-card ${player.isHost ? 'host' : ''} ${isTvSeat ? 'tv-spectator' : ''} ${isCurrentTurn ? 'active-turn' : ''} ${isWinner ? 'winner' : ''} ${isAfk ? 'afk' : ''} ${isTopLeader ? 'top-leader' : ''} ${isLastLoser ? 'last-loser' : ''}`}
             >
               <div className="seat-number">{player.seatCode}</div>
               <div className="seat-info">
@@ -1914,10 +2098,14 @@ function SeatGrid({
               </div>
               <div className="seat-meta">
                 <span className="seat-meta-main">
-                  {inRound && (
-                    isWinner
-                      ? <span className="seat-winner-badge"><CrownIcon /> {place > 0 ? `#${place}` : text.room.finished}</span>
-                      : <span className="seat-cards">{text.room.cardCount(player.cardCount)}</span>
+                  {isTvSeat ? (
+                    <span className="seat-tv-badge">{text.room.tvSeatBadge}</span>
+                  ) : (
+                    inRound && (
+                      isWinner
+                        ? <span className="seat-winner-badge"><CrownIcon /> {place > 0 ? `#${place}` : text.room.finished}</span>
+                        : <span className="seat-cards">{text.room.cardCount(player.cardCount)}</span>
+                    )
                   )}
                   <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
                 </span>
@@ -2063,9 +2251,11 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
 
   const isBombRespond = Boolean(play?.combination.highRank === '2' && (inBombWindow || (isTurn && room.round?.turnMode === 'respond')))
   const selfPlayer = room.players.find((p) => p.playerId === privateState.playerId)
-  const isPlayerTurn = Boolean(isTurn && selfPlayer?.roundStatus === 'active' && !inBombWindow && !inInheritance)
+  const isTvSpectator = Boolean(selfPlayer?.spectatorOnly)
+  const isPlayerTurn = Boolean(!isTvSpectator && isTurn && selfPlayer?.roundStatus === 'active' && !inBombWindow && !inInheritance)
   const isSpectatingWinner = Boolean(
-    (selfPlayer?.roundStatus === 'finished' || selfPlayer?.roundStatus === 'autoWinner')
+    !isTvSpectator
+    && (selfPlayer?.roundStatus === 'finished' || selfPlayer?.roundStatus === 'autoWinner')
     && privateState.spectatorHands
   )
   const spectatorTargets = useMemo(() => {
@@ -2095,18 +2285,40 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
   const effectiveHandMode = isSpectatingWinner && handMode === 'auto' ? 'pinned' : handMode
   const hasRightColumn = showHistoryPanel || showReactionsPanel
   const layoutClass = `game-layout ${!showPlayersPanel ? 'no-left' : ''} ${!hasRightColumn ? 'no-right' : ''}`
-  const cardWidth = 78
-  const preferredOverlap = hand.length <= 8 ? -10 : hand.length <= 15 ? -20 : hand.length <= 22 ? -30 : -35
-  const horizontalTrackWidth = tableAreaWidth > 0 ? Math.max(240, tableAreaWidth - 68) : 640
-  const maxStepToFit = hand.length > 1
-    ? Math.floor((horizontalTrackWidth - cardWidth) / (hand.length - 1))
+  const isCompactTable = tableAreaWidth > 0 && tableAreaWidth <= 520
+  const cardWidth = isCompactTable ? 58 : 78
+  const preferredOverlap = isCompactTable
+    ? (hand.length <= 6 ? -8 : hand.length <= 10 ? -16 : -22)
+    : (hand.length <= 8 ? -10 : hand.length <= 15 ? -20 : hand.length <= 22 ? -30 : -35)
+  const horizontalTrackWidth = tableAreaWidth > 0 ? Math.max(220, tableAreaWidth - (isCompactTable ? 28 : 68)) : 640
+  const minVisibleStep = isCompactTable ? 25 : 22
+  const maxPerRow = Math.max(5, 1 + Math.floor((horizontalTrackWidth - cardWidth) / minVisibleStep))
+  const singleRowLimit = isCompactTable ? Math.min(11, maxPerRow) : Math.min(28, maxPerRow)
+  const isMultiRow = hand.length > singleRowLimit
+  const rowCount = isMultiRow ? Math.max(2, Math.ceil(hand.length / singleRowLimit)) : 1
+  const handRows: Array<{ cards: typeof hand; startIndex: number }> = []
+  if (isMultiRow) {
+    const baseCount = Math.floor(hand.length / rowCount)
+    const remainder = hand.length % rowCount
+    let offset = 0
+    for (let r = 0; r < rowCount; r += 1) {
+      const size = baseCount + (r < remainder ? 1 : 0)
+      handRows.push({ cards: hand.slice(offset, offset + size), startIndex: offset })
+      offset += size
+    }
+  } else {
+    handRows.push({ cards: hand, startIndex: 0 })
+  }
+  const widestRowLength = handRows.reduce((max, row) => Math.max(max, row.cards.length), 0)
+  const maxStepToFit = widestRowLength > 1
+    ? Math.floor((horizontalTrackWidth - cardWidth) / (widestRowLength - 1))
     : cardWidth
-  const isWrappedMultiDeck = hand.length > 30 || (tableAreaWidth > 0 && hand.length > 1 && maxStepToFit < 18)
-  const effectiveStep = isWrappedMultiDeck
-    ? 40
-    : Math.max(18, Math.min(cardWidth + preferredOverlap, maxStepToFit))
-  const fanOverlap = `-${cardWidth - effectiveStep}px`
-  const maxFanAngle = isWrappedMultiDeck ? 0 : Math.min(6.5, Math.max(2.0, hand.length * 0.24))
+  const effectiveStep = isMultiRow
+    ? Math.max(minVisibleStep, Math.min(cardWidth - (isCompactTable ? 22 : 34), maxStepToFit))
+    : Math.max(minVisibleStep, Math.min(cardWidth + preferredOverlap, maxStepToFit))
+  const fanOverlap = `-${Math.max(0, cardWidth - effectiveStep)}px`
+  const maxFanAngle = isMultiRow ? 0 : Math.min(6.5, Math.max(2.0, hand.length * 0.24))
+  const roundWinners = [...(room.round?.autoWinnerIds ?? []), ...(room.round?.finishedOrder ?? [])]
 
   return (
     <section className={layoutClass}>
@@ -2123,7 +2335,47 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
           <div className="rule-note">{text.room.ruleNote}</div>
         </aside>
       )}
-      <section className={`table-area hand-mode-${effectiveHandMode}`} ref={tableAreaRef}>
+      <section className={`table-area ${isTvSpectator ? 'tv-spectator-mode' : `hand-mode-${effectiveHandMode}`}`} ref={tableAreaRef}>
+        <div className="mobile-players-strip" aria-label={text.room.players}>
+          {room.players.map((player) => {
+            const isTvSeat = Boolean(player.spectatorOnly)
+            const isCurrentTurn = !isTvSeat && room.round?.activePlayerId === player.playerId
+            const isWinner = !isTvSeat && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
+            const place = isWinner ? roundWinners.indexOf(player.playerId) + 1 : 0
+            const isAfk = !isTvSeat && Boolean(player.afk) && !isWinner && player.roundStatus === 'active'
+            const isLastLoser = Boolean(!isTvSeat && room.lastLoserPlayerId && room.lastLoserPlayerId === player.playerId)
+            const isTopLeader = Boolean(!isTvSeat && !isLastLoser && room.topLeaderPlayerId && room.topLeaderPlayerId === player.playerId)
+            const hasChat = Boolean(seatChatBubbles?.[player.playerId])
+            const statusClasses = [
+              'mobile-player-pill',
+              isCurrentTurn ? 'active-turn' : '',
+              isWinner ? 'winner' : '',
+              isTvSeat ? 'tv-spectator' : '',
+              isTopLeader ? 'top-leader' : '',
+              isLastLoser ? 'last-loser' : '',
+              isAfk ? 'afk' : '',
+              !player.online ? 'offline' : '',
+              hasChat ? 'has-chat' : ''
+            ].filter(Boolean).join(' ')
+            return (
+              <div className={statusClasses} key={player.playerId}>
+                <span className="mobile-player-seat">{player.seatCode}</span>
+                {isTopLeader && <FlameLeaderIcon />}
+                {isLastLoser && <LoserBadgeIcon />}
+                {isWinner && !isTopLeader && <CrownIcon />}
+                <span className="mobile-player-name">{player.displayName}</span>
+                {isTvSeat ? (
+                  <span className="mobile-player-count tv">TV</span>
+                ) : isWinner ? (
+                  <span className="mobile-player-count winner">{place > 0 ? `#${place}` : '✓'}</span>
+                ) : (
+                  <span className="mobile-player-count">{player.cardCount}</span>
+                )}
+                <span className={!player.online ? 'dot' : isAfk ? 'dot afk' : 'dot online'} />
+              </div>
+            )
+          })}
+        </div>
         <div className={`felt ${isDealing ? 'is-dealing' : ''} ${!showPlayersPanel && !hasRightColumn ? 'expanded' : ''} ${isPlayerTurn ? 'your-turn' : ''} ${isPaused ? 'is-paused' : ''} ${(play?.combination.highRank === '2' || Boolean(pokerFireBurst)) ? 'poker-active' : ''}`}>
           <div className="table-status">
             <span className={isPaused ? 'turn-badge paused' : inBombWindow ? 'turn-badge bomb-window' : inInheritance ? 'turn-badge inheritance' : isTurn ? 'turn-badge active' : 'turn-badge'}>
@@ -2294,47 +2546,56 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
             {inInheritance && hasPassedInheritance && !privateState.submittedInheritanceCards?.length && (
               <p className="warisan-status-pill muted">{text.room.inheritancePassedNote(inheritanceSeconds)}</p>
             )}
-            <div className="table-play-actions">
-              {(() => {
-                const showAutoSkipToggle = !canPlay && canQueueSkip
-                return (
-                  <button
-                    type="button"
-                    className={`ghost-button table-action-btn ${showAutoSkipToggle && queuedSkip ? 'queued-skip' : ''}`}
-                    disabled={showAutoSkipToggle ? false : (!canPlay || !play || inBombWindow)}
-                    onClick={() => {
-                      if (showAutoSkipToggle) {
-                        onToggleQueueSkip()
-                      } else {
-                        onPass()
-                      }
-                    }}
-                  >
-                    {showAutoSkipToggle
-                      ? (queuedSkip ? text.room.queuedSkipActiveButton : text.room.queueSkipButton)
-                      : text.room.passButton}
-                  </button>
-                )
-              })()}
-              <button
-                type="button"
-                className={`primary-button table-action-btn ${isBombRespond ? 'bomb-accept-btn' : ''}`}
-                disabled={!canPlay || !selectedCards.length}
-                onClick={onPlay}
-              >
-                {isBombRespond
-                  ? text.room.bombPlayButton(selectedCards.length)
-                  : canSetorInheritance
-                    ? text.room.inheritanceSubmitButton(selectedCards.length)
-                    : text.room.playButton(selectedCards.length)}
-              </button>
-            </div>
+            {!isTvSpectator && (
+              <div className="table-play-actions">
+                {(() => {
+                  const showAutoSkipToggle = !canPlay && canQueueSkip
+                  return (
+                    <button
+                      type="button"
+                      className={`ghost-button table-action-btn ${showAutoSkipToggle && queuedSkip ? 'queued-skip' : ''}`}
+                      disabled={showAutoSkipToggle ? false : (!canPlay || !play || inBombWindow)}
+                      onClick={() => {
+                        if (showAutoSkipToggle) {
+                          onToggleQueueSkip()
+                        } else {
+                          onPass()
+                        }
+                      }}
+                    >
+                      {showAutoSkipToggle
+                        ? (queuedSkip ? text.room.queuedSkipActiveButton : text.room.queueSkipButton)
+                        : text.room.passButton}
+                    </button>
+                  )
+                })()}
+                <button
+                  type="button"
+                  className={`primary-button table-action-btn ${isBombRespond ? 'bomb-accept-btn' : ''}`}
+                  disabled={!canPlay || !selectedCards.length}
+                  onClick={onPlay}
+                >
+                  {isBombRespond
+                    ? text.room.bombPlayButton(selectedCards.length)
+                    : canSetorInheritance
+                      ? text.room.inheritanceSubmitButton(selectedCards.length)
+                      : text.room.playButton(selectedCards.length)}
+                </button>
+              </div>
+            )}
           </div>
+          {isTvSpectator && (
+            <div className="tv-mode-banner" role="status">
+              <span className="tv-mode-dot" aria-hidden="true" />
+              <span>{text.room.tvModeBanner}</span>
+            </div>
+          )}
         </div>
+        {!isTvSpectator && (
         <div className={`hand-dock hand-panel mode-${effectiveHandMode} ${isSpectatingWinner ? 'is-spectator' : ''} ${isPlayerTurn ? 'your-turn' : ''} ${draggedCardId ? 'is-dragging' : ''}`}>
           <div className="hand-heading">
             <div>
-              <p className="eyebrow">{isSpectatingWinner ? text.room.spectatorEyebrow : text.room.handEyebrow}</p>
+              <p className="eyebrow hand-eyebrow">{isSpectatingWinner ? text.room.spectatorEyebrow : text.room.handEyebrow}</p>
               <div className="hand-title-row">
                 {!isSpectatingWinner && <h3>{text.room.cardCount(privateState.hand.length)}</h3>}
                 {isPlayerTurn && (
@@ -2386,7 +2647,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               {!isSpectatingWinner && effectiveHandMode !== 'hidden' && (
                 <button
                   type="button"
-                  className="ghost-button"
+                  className="ghost-button hand-pin-btn"
                   onClick={() => setHandMode((prev) => (prev === 'pinned' ? 'auto' : 'pinned'))}
                 >
                   {handMode === 'pinned' ? text.room.unpinDeckButton : text.room.pinDeckButton}
@@ -2451,82 +2712,92 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
           )}
           {effectiveHandMode !== 'hidden' && !isSpectatingWinner && (
             <div
-              className={`hand-cards ${isWrappedMultiDeck ? 'wrapped' : 'fanned'}`}
+              className={`hand-cards ${isMultiRow ? 'multi-row' : 'fanned'}`}
               style={{ '--fan-overlap': fanOverlap } as CSSProperties}
               onPointerLeave={() => {
                 lastHoveredCardIdRef.current = null
               }}
             >
-              {hand.map((card, index) => {
-                const isLocked = card.playable === false
-                const isSelectable = !isLocked
-                const isWeaker = !isLocked && beatingCardIds !== null && !beatingCardIds.has(card.id)
-                const isBeatable = !isLocked && beatingCardIds !== null && beatingCardIds.has(card.id)
-                const t = hand.length > 1 ? (index / (hand.length - 1)) * 2 - 1 : 0
-                const fanRotate = `${(t * maxFanAngle).toFixed(2)}deg`
-                const fanY = `${isWrappedMultiDeck ? 0 : (t * t * 8).toFixed(1)}px`
-                const slotStyle = {
-                  '--fan-rotate': fanRotate,
-                  '--fan-y': fanY,
-                  ...(isDealing ? { '--deal-delay': `${SHUFFLE_LEAD_MS + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
-                } as CSSProperties
-                return (
-                  <div
-                    className={`card-slot ${selected.has(card.id) ? 'has-selected' : ''} ${isDealing ? 'dealing' : ''} ${draggedCardId === card.id ? 'dragging' : ''} ${dragOverCardId === card.id ? 'drag-over' : ''}`}
-                    style={slotStyle}
-                    draggable={!isDealing}
-                    onPointerEnter={(event) => {
-                      if (event.pointerType === 'touch') return
-                      if (isDealing || draggedCardId) return
-                      if (lastHoveredCardIdRef.current === card.id) return
-                      lastHoveredCardIdRef.current = card.id
-                      playCardHoverSound(index, hand.length)
-                    }}
-                    onDragStart={(event) => {
-                      setDraggedCardId(card.id)
-                      event.dataTransfer.effectAllowed = 'move'
-                      event.dataTransfer.setData('text/plain', card.id)
-                    }}
-                    onDragOver={(event) => {
-                      if (!draggedCardId || draggedCardId === card.id) return
-                      event.preventDefault()
-                      event.dataTransfer.dropEffect = 'move'
-                      if (dragOverCardId !== card.id) setDragOverCardId(card.id)
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverCardId === card.id) setDragOverCardId(null)
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault()
-                      const sourceId = draggedCardId ?? event.dataTransfer.getData('text/plain')
-                      if (sourceId && sourceId !== card.id) reorderCard(sourceId, card.id)
-                      setDraggedCardId(null)
-                      setDragOverCardId(null)
-                    }}
-                    onDragEnd={() => {
-                      setDraggedCardId(null)
-                      setDragOverCardId(null)
-                    }}
-                    key={card.id}
-                  >
-                    <button
-                      type="button"
-                      className={`card-button ${selected.has(card.id) ? 'selected' : ''} ${isWeaker ? 'weaker' : ''} ${!isSelectable ? 'inactive' : ''}`}
-                      aria-disabled={!isSelectable}
-                      onClick={() => {
-                        if (!isSelectable) return
-                        toggleCard(card.id)
-                      }}
-                    >
-                      {isDealing && <span className="deal-card-back-face" aria-hidden="true" />}
-                      <CardView card={card} weaker={isWeaker} beatable={isBeatable} />
-                    </button>
-                  </div>
-                )
-              })}
+              {handRows.map((row, rowIndex) => (
+                <div
+                  className="hand-row"
+                  key={`row-${rowIndex}`}
+                  style={{ zIndex: rowIndex + 1 }}
+                >
+                  {row.cards.map((card, cardInRowIndex) => {
+                    const index = row.startIndex + cardInRowIndex
+                    const isLocked = card.playable === false
+                    const isSelectable = !isLocked
+                    const isWeaker = !isLocked && beatingCardIds !== null && !beatingCardIds.has(card.id)
+                    const isBeatable = !isLocked && beatingCardIds !== null && beatingCardIds.has(card.id)
+                    const t = hand.length > 1 ? (index / (hand.length - 1)) * 2 - 1 : 0
+                    const fanRotate = `${(t * maxFanAngle).toFixed(2)}deg`
+                    const fanY = `${isMultiRow ? 0 : (t * t * 8).toFixed(1)}px`
+                    const slotStyle = {
+                      '--fan-rotate': fanRotate,
+                      '--fan-y': fanY,
+                      ...(isDealing ? { '--deal-delay': `${SHUFFLE_LEAD_MS + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
+                    } as CSSProperties
+                    return (
+                      <div
+                        className={`card-slot ${selected.has(card.id) ? 'has-selected' : ''} ${isDealing ? 'dealing' : ''} ${draggedCardId === card.id ? 'dragging' : ''} ${dragOverCardId === card.id ? 'drag-over' : ''}`}
+                        style={slotStyle}
+                        draggable={!isDealing}
+                        onPointerEnter={(event) => {
+                          if (event.pointerType === 'touch') return
+                          if (isDealing || draggedCardId) return
+                          if (lastHoveredCardIdRef.current === card.id) return
+                          lastHoveredCardIdRef.current = card.id
+                          playCardHoverSound(index, hand.length)
+                        }}
+                        onDragStart={(event) => {
+                          setDraggedCardId(card.id)
+                          event.dataTransfer.effectAllowed = 'move'
+                          event.dataTransfer.setData('text/plain', card.id)
+                        }}
+                        onDragOver={(event) => {
+                          if (!draggedCardId || draggedCardId === card.id) return
+                          event.preventDefault()
+                          event.dataTransfer.dropEffect = 'move'
+                          if (dragOverCardId !== card.id) setDragOverCardId(card.id)
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverCardId === card.id) setDragOverCardId(null)
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault()
+                          const sourceId = draggedCardId ?? event.dataTransfer.getData('text/plain')
+                          if (sourceId && sourceId !== card.id) reorderCard(sourceId, card.id)
+                          setDraggedCardId(null)
+                          setDragOverCardId(null)
+                        }}
+                        onDragEnd={() => {
+                          setDraggedCardId(null)
+                          setDragOverCardId(null)
+                        }}
+                        key={card.id}
+                      >
+                        <button
+                          type="button"
+                          className={`card-button ${selected.has(card.id) ? 'selected' : ''} ${isWeaker ? 'weaker' : ''} ${!isSelectable ? 'inactive' : ''}`}
+                          aria-disabled={!isSelectable}
+                          onClick={() => {
+                            if (!isSelectable) return
+                            toggleCard(card.id)
+                          }}
+                        >
+                          {isDealing && <span className="deal-card-back-face" aria-hidden="true" />}
+                          <CardView card={card} weaker={isWeaker} beatable={isBeatable} />
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </div>
+        )}
       </section>
       {hasRightColumn && (
         <aside className="right-column">
@@ -2783,6 +3054,7 @@ function RoomMenuOverlay({
   room,
   anchorRef,
   isHost,
+  isHostSpectator,
   isPaused,
   inviteCopied,
   unreadChatCount,
@@ -2794,6 +3066,7 @@ function RoomMenuOverlay({
   onOpenChat,
   onOpenLeaderboard,
   onTogglePause,
+  onToggleHostSpectator,
   onRestartRound,
   onLeaveRoom,
   onCloseRoom
@@ -2801,6 +3074,7 @@ function RoomMenuOverlay({
   room: PublicRoomState
   anchorRef: { current: HTMLButtonElement | null }
   isHost: boolean
+  isHostSpectator: boolean
   isPaused: boolean
   inviteCopied: boolean
   unreadChatCount: number
@@ -2812,6 +3086,7 @@ function RoomMenuOverlay({
   onOpenChat: () => void
   onOpenLeaderboard: () => void
   onTogglePause: () => void
+  onToggleHostSpectator: () => void
   onRestartRound: () => void
   onLeaveRoom: () => void
   onCloseRoom: () => void
@@ -2906,6 +3181,14 @@ function RoomMenuOverlay({
                   {text.room.roomConfigSummary(room.settings.deckCount, room.settings.idleTimeoutSeconds)}
                 </span>
               </button>
+              <button
+                type="button"
+                className={`ghost-button room-menu-item room-menu-item-wide ${isHostSpectator ? 'tv-mode-menu-active' : ''}`}
+                onClick={onToggleHostSpectator}
+              >
+                <span>{isHostSpectator ? text.room.joinAsPlayerButton : text.room.switchToTvModeButton}</span>
+                {isHostSpectator && <span className="room-menu-tv-tag">{text.room.tvMenuActiveTag}</span>}
+              </button>
               {room.status === 'inRound' && (
                 <>
                   <button
@@ -2977,6 +3260,8 @@ function RoomChatWidget({
   onSendMessage: (text: string) => void
 }) {
   const [draft, setDraft] = useState('')
+  const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null)
+  const [mobileKeyboardInset, setMobileKeyboardInset] = useState(0)
   const listRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
@@ -2984,17 +3269,51 @@ function RoomChatWidget({
     if (!open) return
     const listEl = listRef.current
     if (listEl) listEl.scrollTop = listEl.scrollHeight
-  }, [open, messages.length])
+  }, [open, messages.length, mobileViewportHeight])
 
   useEffect(() => {
-    if (!open) return
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 40)
+    if (!open) {
+      setMobileViewportHeight(null)
+      setMobileKeyboardInset(0)
+      return
+    }
+
+    const syncMobileViewport = () => {
+      if (window.innerWidth > 720) {
+        setMobileViewportHeight(null)
+        setMobileKeyboardInset(0)
+        return
+      }
+      const vv = window.visualViewport
+      if (!vv) {
+        setMobileViewportHeight(window.innerHeight)
+        setMobileKeyboardInset(0)
+        return
+      }
+      const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
+      setMobileViewportHeight(Math.round(vv.height))
+      setMobileKeyboardInset(inset)
+    }
+
+    syncMobileViewport()
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', syncMobileViewport)
+    vv?.addEventListener('scroll', syncMobileViewport)
+    window.addEventListener('resize', syncMobileViewport)
+
+    const shouldAutoFocus = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(hover: hover) and (pointer: fine)').matches
+    const timer = shouldAutoFocus ? window.setTimeout(() => inputRef.current?.focus(), 40) : null
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', handleKey)
     return () => {
-      window.clearTimeout(timer)
+      if (timer !== null) window.clearTimeout(timer)
+      vv?.removeEventListener('resize', syncMobileViewport)
+      vv?.removeEventListener('scroll', syncMobileViewport)
+      window.removeEventListener('resize', syncMobileViewport)
       window.removeEventListener('keydown', handleKey)
     }
   }, [open, onClose])
@@ -3015,7 +3334,14 @@ function RoomChatWidget({
   }
 
   const widget = (
-    <div className={`room-chat-dock ${open ? 'is-open' : ''}`}>
+    <>
+      {open && <div className="room-chat-backdrop" onClick={onClose} aria-hidden="true" />}
+      <div
+        className={`room-chat-dock ${open ? 'is-open' : ''}`}
+        style={open && mobileViewportHeight
+          ? ({ '--chat-vv-height': `${mobileViewportHeight}px`, '--chat-kb-inset': `${mobileKeyboardInset}px` } as CSSProperties)
+          : undefined}
+      >
       {!open && popups.length > 0 && (
         <div className="chat-toast-stack" aria-live="polite">
           {popups.map((msg) => {
@@ -3130,7 +3456,8 @@ function RoomChatWidget({
           {unreadCount > 0 && <span className="chat-unread-pill">{unreadCount > 9 ? '9+' : unreadCount}</span>}
         </button>
       )}
-    </div>
+      </div>
+    </>
   )
 
   return typeof document !== 'undefined' ? createPortal(widget, document.body) : widget
@@ -3647,12 +3974,14 @@ function ScreenFireOverlay({ fireKey, onDone }: { fireKey: string; onDone: () =>
     }
   }, [fireKey])
 
+  const fireSrc = getPreloadedAssetObjectUrl('/effects/poker-fire.mp4') ?? '/effects/poker-fire.mp4'
+
   return (
     <div className="screen-fire-overlay" key={fireKey} aria-hidden="true">
       <video
         ref={videoRef}
         className="screen-fire-source"
-        src="/effects/poker-fire.mp4"
+        src={fireSrc}
         muted
         playsInline
         preload="auto"

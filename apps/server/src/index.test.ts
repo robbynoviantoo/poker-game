@@ -1142,3 +1142,83 @@ test('host can updateRoomSettings for next game without disturbing active round 
   expect(reloadedTotalCards).toBeGreaterThan(round1TotalCards * 2)
   ;(room as any).clearTimers()
 })
+
+test('host can run room in TV spectator mode without cards or opponent-hand leaks and switch to playing mode', () => {
+  const manager = new RoomManager({ dbPath: ':memory:', sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('TV Screen', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  }, { hostSpectator: true })
+
+  const hostMsgs: string[] = []
+  const g1Msgs: string[] = []
+  room.attach(host.playerId, host.reconnectToken, { send(m: string) { hostMsgs.push(m) }, close() {} })
+
+  // Alone in lobby as TV spectator: room is still listed with all playing seats available and empty leaderboard
+  expect(host.seatCode).toBe('TV')
+  expect(manager.listRooms()).toHaveLength(1)
+  expect(manager.listRooms()[0].onlinePlayers).toBe(1)
+  expect(manager.listRooms()[0].availableSeats).toBe(4)
+  expect(room.getLeaderboard()).toHaveLength(0)
+
+  // Only 1 playing guest joins -> cannot start round because TV host does not play
+  const guest1 = room.addPlayer('g1', 'Guest 1')
+  room.attach(guest1.playerId, guest1.reconnectToken, { send(m: string) { g1Msgs.push(m) }, close() {} })
+  expect(() => room.startRound(host.playerId)).toThrow('At least two online players are required')
+
+  // 2nd playing guest joins -> host starts round, only Guest 1 & Guest 2 receive cards
+  const guest2 = room.addPlayer('g2', 'Guest 2')
+  room.attach(guest2.playerId, guest2.reconnectToken, { send() {}, close() {} })
+  room.startRound(host.playerId)
+
+  const hostPrivate = (room as any).toPrivate(host.playerId)
+  const hostSeat = hostPrivate.public.players.find((p: { playerId: string }) => p.playerId === host.playerId)
+  expect(hostSeat.spectatorOnly).toBe(true)
+  expect(hostSeat.seatCode).toBe('TV')
+  expect(hostSeat.roundStatus).toBe('spectator')
+  expect(hostPrivate.hand).toHaveLength(0)
+  // TV host MUST NEVER see hidden opponent hands!
+  expect(hostPrivate.spectatorHands).toBeUndefined()
+
+  // TV host chat is normal public chat (not hidden spectator chat)
+  g1Msgs.length = 0
+  room.handle(host.playerId, { type: 'sendChat', payload: { text: 'Selamat bertanding!' } })
+  expect(g1Msgs.some((raw) => {
+    const msg = JSON.parse(raw)
+    return msg.type === 'roomChat' && msg.payload.text === 'Selamat bertanding!' && !msg.payload.spectatorOnly
+  })).toBe(true)
+
+  // Round completes -> TV host is still excluded from leaderboard
+  ;(room as any).players.get(guest1.playerId).hand = [{ id: 'g1-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [{ id: 'g2-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true }]
+  ;(room as any).round.activePlayerId = guest1.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(guest1.playerId, ['g1-4s'])
+
+  expect((room.getLeaderboard() as Array<{ playerId: string }>).some((row) => row.playerId === host.playerId)).toBe(false)
+  expect(room.getLeaderboard()).toHaveLength(2)
+
+  // Host switches from TV spectator mode -> joins as active player for Round 2
+  room.handle(host.playerId, { type: 'setHostSpectatorMode', payload: { spectatorOnly: false } })
+  const joinedHostSeat = (room as any).toPrivate(host.playerId).public.players.find((p: { playerId: string }) => p.playerId === host.playerId)
+  expect(joinedHostSeat.spectatorOnly).toBe(false)
+  expect(joinedHostSeat.seatCode).not.toBe('TV')
+
+  room.startRound(host.playerId)
+  const round2HostPrivate = (room as any).toPrivate(host.playerId)
+  expect(round2HostPrivate.hand.length).toBeGreaterThan(0)
+  expect(round2HostPrivate.public.players.find((p: { playerId: string }) => p.playerId === host.playerId).roundStatus).toBe('active')
+
+  // Host switches back to TV spectator mode mid-round -> cleanly exits round while Guest 1 & Guest 2 continue
+  room.handle(host.playerId, { type: 'setHostSpectatorMode', payload: { spectatorOnly: true } })
+  const backToTvPrivate = (room as any).toPrivate(host.playerId)
+  expect(backToTvPrivate.hand).toHaveLength(0)
+  expect(backToTvPrivate.spectatorHands).toBeUndefined()
+  expect(backToTvPrivate.public.status).toBe('inRound')
+  expect(backToTvPrivate.public.players.find((p: { playerId: string }) => p.playerId === host.playerId).seatCode).toBe('TV')
+  expect(backToTvPrivate.public.round.activePlayerId).not.toBe(host.playerId)
+  ;(room as any).clearTimers()
+})

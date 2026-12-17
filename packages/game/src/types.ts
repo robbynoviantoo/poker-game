@@ -93,6 +93,7 @@ export interface PlayerSnapshot {
   displayName: string
   online: boolean
   afk?: boolean
+  spectatorOnly?: boolean
   roundStatus: 'waiting' | 'active' | 'finished' | 'lost' | 'spectator' | 'skipped' | 'autoWinner'
   cardCount: number
   isHost: boolean

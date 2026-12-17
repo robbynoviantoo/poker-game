@@ -1,4 +1,5 @@
 import type { Card, Combination, Rank } from '@pokeran/game'
+import { fetchCachedArrayBuffer, getPreloadedAssetObjectUrl } from '../assets/gameAssets.ts'
 
 const MUTE_STORAGE_KEY = 'pokeran:soundMuted'
 const VOLUME_STORAGE_KEY = 'pokeran:soundVolume'
@@ -260,12 +261,11 @@ export function preloadYourTurnVoice(): Promise<AudioBuffer | null> {
   if (yourTurnVoiceBuffer) return Promise.resolve(yourTurnVoiceBuffer)
   if (yourTurnVoiceLoadPromise) return yourTurnVoiceLoadPromise
   const ctx = getAudioContext()
-  if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null)
-  yourTurnVoiceLoadPromise = fetch('/audio/your-turn.m4a')
-    .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Audio fetch failed'))))
-    .then((raw) => ctx.decodeAudioData(raw.slice(0)))
+  if (!ctx) return Promise.resolve(null)
+  yourTurnVoiceLoadPromise = fetchCachedArrayBuffer('/audio/your-turn.m4a')
+    .then((raw) => (raw ? ctx.decodeAudioData(raw.slice(0)) : null))
     .then((decoded) => {
-      yourTurnVoiceBuffer = decoded
+      if (decoded) yourTurnVoiceBuffer = decoded
       return decoded
     })
     .catch(() => null)
@@ -279,12 +279,11 @@ export function preloadPokerFireSfx(): Promise<AudioBuffer | null> {
   if (pokerFireBuffer) return Promise.resolve(pokerFireBuffer)
   if (pokerFireLoadPromise) return pokerFireLoadPromise
   const ctx = getAudioContext()
-  if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null)
-  pokerFireLoadPromise = fetch('/effects/poker-fire-audio.mp4')
-    .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Audio fetch failed'))))
-    .then((raw) => ctx.decodeAudioData(raw.slice(0)))
+  if (!ctx) return Promise.resolve(null)
+  pokerFireLoadPromise = fetchCachedArrayBuffer('/effects/poker-fire-audio.mp4')
+    .then((raw) => (raw ? ctx.decodeAudioData(raw.slice(0)) : null))
     .then((decoded) => {
-      pokerFireBuffer = decoded
+      if (decoded) pokerFireBuffer = decoded
       return decoded
     })
     .catch(() => null)
@@ -294,12 +293,20 @@ export function preloadPokerFireSfx(): Promise<AudioBuffer | null> {
   return pokerFireLoadPromise
 }
 
+const BGM_ASSET_URL = '/audio/pokerun.m4a'
+let bgmUsingBlobSrc = false
+
 function getBacksoundAudio(): HTMLAudioElement | null {
   if (typeof window === 'undefined' || typeof Audio === 'undefined') return null
+  const preloadedUrl = getPreloadedAssetObjectUrl(BGM_ASSET_URL)
   if (!bgmAudio) {
-    bgmAudio = new Audio('/audio/pokerun.mp3')
+    bgmAudio = new Audio(preloadedUrl ?? BGM_ASSET_URL)
+    bgmUsingBlobSrc = Boolean(preloadedUrl)
     bgmAudio.loop = true
     bgmAudio.preload = 'auto'
+  } else if (preloadedUrl && !bgmUsingBlobSrc && bgmAudio.paused) {
+    bgmAudio.src = preloadedUrl
+    bgmUsingBlobSrc = true
   }
   return bgmAudio
 }
@@ -647,19 +654,46 @@ export function getCardVoiceClipKey(combination: Combination): string | null {
   return null
 }
 
+const MAX_VOICE_DECODE_CONCURRENCY = 3
+const queuedVoiceKeys: string[] = []
+const queuedVoiceKeySet = new Set<string>()
+let activeVoicePreloads = 0
+
+function drainVoicePreloadQueue(): void {
+  while (activeVoicePreloads < MAX_VOICE_DECODE_CONCURRENCY && queuedVoiceKeys.length > 0) {
+    const nextKey = queuedVoiceKeys.shift()
+    if (!nextKey) continue
+    queuedVoiceKeySet.delete(nextKey)
+    if (cardVoiceBufferCache.has(nextKey) || cardVoiceInflight.has(nextKey)) continue
+    activeVoicePreloads += 1
+    void loadCardVoiceBuffer(nextKey).finally(() => {
+      activeVoicePreloads = Math.max(0, activeVoicePreloads - 1)
+      drainVoicePreloadQueue()
+    })
+  }
+}
+
+function enqueueVoicePreloadKeys(keys: Iterable<string>): void {
+  for (const key of keys) {
+    if (cardVoiceBufferCache.has(key) || cardVoiceInflight.has(key) || queuedVoiceKeySet.has(key)) continue
+    queuedVoiceKeySet.add(key)
+    queuedVoiceKeys.push(key)
+  }
+  drainVoicePreloadQueue()
+}
+
 function loadCardVoiceBuffer(clipKey: string): Promise<AudioBuffer | null> {
   const cached = cardVoiceBufferCache.get(clipKey)
   if (cached) return Promise.resolve(cached)
   const inflight = cardVoiceInflight.get(clipKey)
   if (inflight) return inflight
   const ctx = getAudioContext()
-  if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null)
+  if (!ctx) return Promise.resolve(null)
 
-  const promise = fetch(`/audio/cards/${encodeURIComponent(clipKey)}.m4a`)
-    .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Card voice fetch failed'))))
-    .then((raw) => ctx.decodeAudioData(raw.slice(0)))
+  const promise = fetchCachedArrayBuffer(`/audio/cards/${encodeURIComponent(clipKey)}.m4a`)
+    .then((raw) => (raw ? ctx.decodeAudioData(raw.slice(0)) : null))
     .then((decoded) => {
-      cardVoiceBufferCache.set(clipKey, decoded)
+      if (decoded) cardVoiceBufferCache.set(clipKey, decoded)
       return decoded
     })
     .catch(() => null)
@@ -688,11 +722,7 @@ export function preloadHandCardVoices(hand: Card[]): void {
       keys.add(`bomb_four_${rank}`)
     }
   }
-  for (const key of keys) {
-    if (!cardVoiceBufferCache.has(key) && !cardVoiceInflight.has(key)) {
-      void loadCardVoiceBuffer(key)
-    }
-  }
+  enqueueVoicePreloadKeys(keys)
 }
 
 const ALL_BOMB_VOICE_KEYS = [
@@ -705,11 +735,7 @@ const ALL_BOMB_VOICE_KEYS = [
 /** Preloads bomb voice clips during the 10s bombWindow so victims hear the bomb callout at 0ms lag. */
 export function preloadBombCardVoices(): void {
   if (muted || !cardVoiceEnabled || !audioContext) return
-  for (const key of ALL_BOMB_VOICE_KEYS) {
-    if (!cardVoiceBufferCache.has(key) && !cardVoiceInflight.has(key)) {
-      void loadCardVoiceBuffer(key)
-    }
-  }
+  enqueueVoicePreloadKeys(ALL_BOMB_VOICE_KEYS)
 }
 
 /** Returns delay (in seconds) that waits until any active/pending card voice announcement finishes cleanly. */
@@ -1022,10 +1048,8 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
   try {
     let buffer = decodedClipCache.get(audioUrl)
     if (!buffer) {
-      const response = await fetch(audioUrl)
-      if (!response.ok || playSeq !== soundboardPlaySeq) return
-      const raw = await response.arrayBuffer()
-      if (playSeq !== soundboardPlaySeq) return
+      const raw = await fetchCachedArrayBuffer(audioUrl)
+      if (!raw || playSeq !== soundboardPlaySeq) return
       buffer = await ctx.decodeAudioData(raw.slice(0))
       decodedClipCache.set(audioUrl, buffer)
     }
@@ -1061,7 +1085,8 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
   } catch {
     if (playSeq !== soundboardPlaySeq) return
     stopActiveSoundboardClip()
-    const audio = new Audio(audioUrl)
+    const fallbackSrc = getPreloadedAssetObjectUrl(audioUrl) ?? audioUrl
+    const audio = new Audio(fallbackSrc)
     audio.volume = Math.min(1, currentMediaGainValue() * clipScale)
     let timerId: number | null = null
     const cleanup = () => {

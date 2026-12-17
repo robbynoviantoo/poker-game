@@ -41,6 +41,7 @@ interface Player {
   reconnectToken: string
   online: boolean
   afk: boolean
+  spectatorOnly?: boolean
   socket?: RoomSocket
   hand: Card[]
   roundStatus: PlayerSnapshot['roundStatus']
@@ -185,7 +186,26 @@ export class Room {
     }
   }
 
-  addHost(displayName: string): { playerId: string; seatCode: string; reconnectToken: string } {
+  addHost(displayName: string, spectatorOnly = false): { playerId: string; seatCode: string; reconnectToken: string } {
+    if (spectatorOnly) {
+      if (this.isClosed()) throw new RoomJoinError('ROOM_UNAVAILABLE', 'Room is no longer available')
+      const trimmedName = displayName.trim() || 'Host TV'
+      const reconnectToken = crypto.randomUUID()
+      this.players.set(this.hostPlayerId, {
+        playerId: this.hostPlayerId,
+        seatCode: 'TV',
+        displayName: trimmedName,
+        reconnectToken,
+        online: true,
+        afk: false,
+        spectatorOnly: true,
+        hand: [],
+        roundStatus: 'spectator'
+      })
+      this.touchActivity()
+      this.syncOfflineState()
+      return { playerId: this.hostPlayerId, seatCode: 'TV', reconnectToken }
+    }
     return this.addPlayer(this.hostPlayerId, displayName, '01')
   }
 
@@ -206,17 +226,20 @@ export class Room {
       const reconnectToken = crypto.randomUUID()
       offlineMatch.displayName = trimmedName
       offlineMatch.reconnectToken = reconnectToken
-      this.leaderboard.registerPlayers(this.id, [{ playerId: offlineMatch.playerId, displayName: trimmedName }])
+      if (!offlineMatch.spectatorOnly) {
+        this.leaderboard.registerPlayers(this.id, [{ playerId: offlineMatch.playerId, displayName: trimmedName }])
+      }
       this.touchActivity()
       this.syncOfflineState()
       return { playerId: offlineMatch.playerId, seatCode: offlineMatch.seatCode, reconnectToken }
     }
-    if (this.players.size >= this.settings.seatCount) throw new RoomJoinError('ROOM_FULL', 'Room is full')
+    const playingCount = [...this.players.values()].filter((p) => !p.spectatorOnly).length
+    if (playingCount >= this.settings.seatCount) throw new RoomJoinError('ROOM_FULL', 'Room is full')
     const seatCode = requestedCode ?? this.findOpenSeat()
     if (this.playersForSeat(seatCode)) throw new Error('Seat is occupied')
     const reconnectToken = crypto.randomUUID()
     this.players.set(playerId, {
-      playerId, seatCode, displayName: trimmedName, reconnectToken, online: true, afk: false, hand: [], roundStatus: 'waiting'
+      playerId, seatCode, displayName: trimmedName, reconnectToken, online: true, afk: false, spectatorOnly: false, hand: [], roundStatus: 'waiting'
     })
     this.leaderboard.registerPlayers(this.id, [{ playerId, displayName: trimmedName }])
     this.touchActivity()
@@ -305,7 +328,9 @@ export class Room {
     if (!nextName) throw new Error('Player name cannot be empty')
     if (player.displayName === nextName) return
     player.displayName = nextName
-    this.leaderboard.renamePlayer(this.id, playerId, nextName)
+    if (!player.spectatorOnly) {
+      this.leaderboard.renamePlayer(this.id, playerId, nextName)
+    }
     for (const msg of this.chatHistory) {
       if (msg.playerId === playerId) msg.displayName = nextName
     }
@@ -353,7 +378,8 @@ export class Room {
     const round = this.round
     const wasActiveTurn = Boolean(this.status === 'inRound' && round?.activePlayerId === targetPlayerId)
     const wasBombWindowLeader = Boolean(this.status === 'inRound' && round?.phase === 'bombWindow' && round.leadPlayerId === targetPlayerId)
-    if (this.status === 'inRound' && round && this.players.size > 2) {
+    const playingBeforeRemove = [...this.players.values()].filter((p) => !p.spectatorOnly).length
+    if (this.status === 'inRound' && round && playingBeforeRemove > 2) {
       if (round.phase === 'playing' && wasActiveTurn) {
         this.skipCurrentPlayer()
       } else if (round.phase === 'playing' && round.turnMode === 'respond' && round.lastPlay && round.leadPlayerId !== targetPlayerId) {
@@ -402,14 +428,15 @@ export class Room {
     }
 
     if (this.status === 'inRound') {
-      if (this.players.size < 2) {
+      const playingRemaining = [...this.players.values()].filter((p) => !p.spectatorOnly).length
+      if (playingRemaining < 2) {
         this.clearTimers()
         this.round = null
         this.status = 'lobby'
         this.applyPendingSettings()
         for (const remaining of this.players.values()) {
           remaining.hand = []
-          remaining.roundStatus = 'waiting'
+          remaining.roundStatus = remaining.spectatorOnly ? 'spectator' : 'waiting'
         }
       } else {
         if (round && wasBombWindowLeader && round.phase === 'bombWindow') {
@@ -455,7 +482,7 @@ export class Room {
 
   restartRound(playerId: string): void {
     this.requireHost(playerId)
-    const eligible = [...this.players.values()].filter((player) => player.online)
+    const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
     if (eligible.length < 2) throw new Error('At least two online players are required')
     this.clearTimers()
     this.beginRound()
@@ -463,16 +490,21 @@ export class Room {
 
   private beginRound(): void {
     this.applyPendingSettings()
+    const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
+    if (eligible.length < 2) throw new Error('At least two online players are required')
     if (this.roundNumber > 0) {
-      const shuffledPlayers = shuffle([...this.players.values()])
+      const playingPlayers = shuffle([...this.players.values()].filter((player) => !player.spectatorOnly))
+      const spectatorPlayers = [...this.players.values()].filter((player) => player.spectatorOnly)
       this.players.clear()
-      shuffledPlayers.forEach((player, index) => {
+      playingPlayers.forEach((player, index) => {
         player.seatCode = String(index + 1).padStart(2, '0')
         this.players.set(player.playerId, player)
       })
+      for (const spectator of spectatorPlayers) {
+        spectator.seatCode = 'TV'
+        this.players.set(spectator.playerId, spectator)
+      }
     }
-    const eligible = [...this.players.values()].filter((player) => player.online)
-    if (eligible.length < 2) throw new Error('At least two online players are required')
     this.roundNumber += 1
     const cards = shuffle(makeDeck(this.settings.deckCount))
     const hands = dealCards(cards, eligible.map((player) => player.playerId))
@@ -484,12 +516,17 @@ export class Room {
     const eligibleIds = new Set(eligible.map((player) => player.playerId))
     for (const player of this.players.values()) {
       player.afk = false
-      player.hand = hands.get(player.playerId) ?? []
-      player.roundStatus = !eligibleIds.has(player.playerId)
-        ? 'skipped'
-        : hasPlayableCards(player.hand) ? 'active' : 'autoWinner'
+      if (player.spectatorOnly) {
+        player.hand = []
+        player.roundStatus = 'spectator'
+      } else {
+        player.hand = hands.get(player.playerId) ?? []
+        player.roundStatus = !eligibleIds.has(player.playerId)
+          ? 'skipped'
+          : hasPlayableCards(player.hand) ? 'active' : 'autoWinner'
+      }
     }
-    const playersOrder = [...this.players.values()].map((player) => player.playerId)
+    const playersOrder = [...this.players.values()].filter((player) => !player.spectatorOnly).map((player) => player.playerId)
     const autoWinnerIds = [...this.players.values()].filter((player) => eligibleIds.has(player.playerId) && !hasPlayableCards(player.hand)).map((player) => player.playerId)
     this.round = {
       roundNumber: this.roundNumber,
@@ -816,6 +853,7 @@ export class Room {
 
   getListItem(): RoomListItem {
     const onlinePlayers = [...this.players.values()].filter((player) => player.online).length
+    const playingCount = [...this.players.values()].filter((player) => !player.spectatorOnly).length
     return {
       roomId: this.id,
       joinCode: this.joinCode,
@@ -823,7 +861,7 @@ export class Room {
       status: this.status === 'closed' ? 'lobby' : this.status,
       onlinePlayers,
       seatCount: this.settings.seatCount,
-      availableSeats: this.settings.seatCount - this.players.size,
+      availableSeats: Math.max(0, this.settings.seatCount - playingCount),
       deckCount: this.settings.deckCount
     }
   }
@@ -904,7 +942,7 @@ export class Room {
     const applyNow = Boolean(input.applyNow)
 
     if (applyNow) {
-      const eligible = [...this.players.values()].filter((player) => player.online)
+      const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
       if (eligible.length < 2) {
         throw new Error('Minimal 2 pemain online diperlukan untuk memuat ulang game sekarang')
       }
@@ -941,6 +979,114 @@ export class Room {
     this.broadcast()
   }
 
+  setHostSpectatorMode(playerId: string, spectatorOnly: boolean): void {
+    this.requireHost(playerId)
+    const player = this.requirePlayer(playerId)
+    const targetMode = Boolean(spectatorOnly)
+    if (Boolean(player.spectatorOnly) === targetMode) return
+
+    if (targetMode) {
+      const round = this.round
+      const wasInActiveRound = Boolean(this.status === 'inRound' && round && round.playersOrder.includes(playerId))
+      const wasActiveTurn = Boolean(wasInActiveRound && round?.activePlayerId === playerId)
+      const wasBombWindowLeader = Boolean(wasInActiveRound && round?.phase === 'bombWindow' && round.leadPlayerId === playerId)
+      const playingRemaining = [...this.players.values()].filter((p) => !p.spectatorOnly && p.playerId !== playerId).length
+
+      if (wasInActiveRound && round && playingRemaining >= 2) {
+        if (round.phase === 'playing' && wasActiveTurn) {
+          this.skipCurrentPlayer()
+        } else if (round.phase === 'playing' && round.turnMode === 'respond' && round.lastPlay && round.leadPlayerId !== playerId) {
+          const respondersLeft = this.playersInRound().filter((p) => p.playerId !== round.leadPlayerId && p.playerId !== playerId)
+          const passedLeft = respondersLeft.filter((p) => round.passedPlayerIds.includes(p.playerId))
+          if (respondersLeft.length > 0 && passedLeft.length >= respondersLeft.length) {
+            const leadPlayerId = round.leadPlayerId
+            round.lastPlay = null
+            round.passedPlayerIds = []
+            const leadPlayer = leadPlayerId ? this.players.get(leadPlayerId) : undefined
+            round.activePlayerId = leadPlayer && leadPlayer.roundStatus === 'active' && hasPlayableCards(leadPlayer.hand)
+              ? leadPlayerId
+              : leadPlayerId ? this.nextEligible(leadPlayerId) : this.firstActive(round.playersOrder)
+            round.turnMode = 'lead'
+          }
+        }
+      }
+
+      player.spectatorOnly = true
+      player.seatCode = 'TV'
+      player.hand = []
+      player.afk = false
+      player.roundStatus = 'spectator'
+
+      if (round) {
+        round.hands.delete(playerId)
+        round.initialHands.delete(playerId)
+        round.inheritanceSubmissions.delete(playerId)
+        round.playersOrder = round.playersOrder.filter((id) => id !== playerId)
+        round.passedPlayerIds = round.passedPlayerIds.filter((id) => id !== playerId)
+        round.inheritancePassedIds = round.inheritancePassedIds.filter((id) => id !== playerId)
+        round.finishedOrder = round.finishedOrder.filter((id) => id !== playerId)
+        round.autoWinnerIds = round.autoWinnerIds.filter((id) => id !== playerId)
+        if (round.leadPlayerId === playerId) round.leadPlayerId = null
+        if (round.loserPlayerId === playerId) round.loserPlayerId = null
+        if (round.pausedBombSourcePlayerId === playerId) round.pausedBombSourcePlayerId = null
+      }
+
+      if (this.status === 'inRound') {
+        if (playingRemaining < 2) {
+          this.clearTimers()
+          this.round = null
+          this.status = 'lobby'
+          this.applyPendingSettings()
+          for (const remaining of this.players.values()) {
+            remaining.hand = []
+            remaining.roundStatus = remaining.spectatorOnly ? 'spectator' : 'waiting'
+          }
+        } else if (round) {
+          if (wasBombWindowLeader && round.phase === 'bombWindow') {
+            if (this.bombWindowTimer) {
+              clearTimeout(this.bombWindowTimer)
+              this.bombWindowTimer = null
+            }
+            round.phase = 'playing'
+            round.bombWindowDeadline = null
+            round.pausedBombRemainingMs = null
+            round.lastPlay = null
+            round.turnMode = 'lead'
+            round.activePlayerId = this.firstOnlineActive(round.playersOrder) ?? this.firstActive(round.playersOrder)
+          }
+          this.finishIfNeeded()
+          if (this.status === 'inRound' && this.round) {
+            if (this.round.phase === 'inheritance' && !this.round.paused && this.allInheritancePlayersResponded()) {
+              this.resolveInheritance()
+              return
+            }
+            if (this.round.phase === 'playing' && (!this.round.activePlayerId || this.round.activePlayerId === playerId)) {
+              this.round.activePlayerId = this.firstOnlineActive(this.round.playersOrder) ?? this.firstActive(this.round.playersOrder)
+              this.round.turnMode = 'lead'
+            }
+            if (!this.round.paused && (wasActiveTurn || wasBombWindowLeader || (this.round.phase === 'playing' && this.round.activePlayerId))) {
+              this.scheduleTurn()
+            }
+          }
+        }
+      }
+      this.refreshHallOfFame()
+      this.broadcast()
+      return
+    }
+
+    const playingCount = [...this.players.values()].filter((p) => !p.spectatorOnly).length
+    if (playingCount >= this.settings.seatCount) throw new RoomJoinError('ROOM_FULL', 'Room is full')
+    player.spectatorOnly = false
+    player.seatCode = this.findOpenSeat()
+    player.hand = []
+    player.afk = false
+    player.roundStatus = 'waiting'
+    this.leaderboard.registerPlayers(this.id, [{ playerId: player.playerId, displayName: player.displayName }])
+    this.refreshHallOfFame()
+    this.broadcast()
+  }
+
   cancelAfk(playerId: string): void {
     const player = this.requirePlayer(playerId)
     if (!player.afk) return
@@ -966,6 +1112,9 @@ export class Room {
           idleTimeoutSeconds: Number(payload.idleTimeoutSeconds),
           applyNow: Boolean(payload.applyNow)
         })
+        break
+      case 'setHostSpectatorMode':
+        this.setHostSpectatorMode(playerId, Boolean(payload.spectatorOnly))
         break
       case 'startRound': this.startRound(playerId); break
       case 'restartRound': this.restartRound(playerId); break
@@ -1023,7 +1172,8 @@ export class Room {
     round.bombWindowDeadline = null
     round.turnMode = null
     this.applyPendingSettings()
-    this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), [...this.players.values()])
+    const playingParticipants = [...this.players.values()].filter((player) => !player.spectatorOnly)
+    this.leaderboard.recordRound(this.id, this.toRoundSnapshot(), playingParticipants)
     this.lastLoserPlayerId = round.loserPlayerId ?? null
     this.refreshHallOfFame()
     this.broadcastEvent({ type: 'roomChatHistory', payload: [...this.chatHistory] })
@@ -1412,6 +1562,7 @@ export class Room {
         displayName: player.displayName,
         online: player.online,
         afk: player.afk,
+        spectatorOnly: Boolean(player.spectatorOnly),
         roundStatus: player.roundStatus,
         cardCount: player.hand.length,
         isHost: player.playerId === this.hostPlayerId
@@ -1424,6 +1575,7 @@ export class Room {
     const player = this.requirePlayer(playerId)
     const canSpectateOpponents = this.status === 'inRound'
       && Boolean(this.round)
+      && !player.spectatorOnly
       && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
     const spectatorHands = canSpectateOpponents
       ? Object.fromEntries(
@@ -1446,6 +1598,7 @@ export class Room {
   private isSpectatorInActiveRound(player: Player): boolean {
     return this.status === 'inRound'
       && Boolean(this.round)
+      && !player.spectatorOnly
       && (player.roundStatus === 'finished' || player.roundStatus === 'autoWinner')
   }
 
@@ -1615,7 +1768,7 @@ export class RoomManager {
     return closedCodes
   }
 
-  createRoom(hostName: string, settings: RoomSettings): { room: Room; player: ReturnType<Room['addHost']> } {
+  createRoom(hostName: string, settings: RoomSettings, options?: { hostSpectator?: boolean }): { room: Room; player: ReturnType<Room['addHost']> } {
     this.pruneInactiveRooms()
     if (settings.seatCount < 2 || settings.seatCount > 50) throw new Error('seatCount must be between 2 and 50')
     if (settings.deckCount < 1 || settings.deckCount > 60) throw new Error('deckCount must be between 1 and 60')
@@ -1627,7 +1780,7 @@ export class RoomManager {
     }
     const hostId = crypto.randomUUID()
     const room = new Room(id, joinCode, hostId, displayName, settings, this.leaderboard, this.now)
-    const player = room.addHost(hostName)
+    const player = room.addHost(hostName, Boolean(options?.hostSpectator))
     this.roomsByCode.set(joinCode, room)
     return { room, player }
   }

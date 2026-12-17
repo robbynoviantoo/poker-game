@@ -90,7 +90,7 @@ const app = new Elysia()
       status: 200,
       headers: {
         'Content-Type': clip.mimeType,
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'public, max-age=604800, immutable',
         ...corsHeaders
       }
     })
@@ -102,6 +102,7 @@ const app = new Elysia()
     return jsonResponse({ ok: true })
   })
   .ws('/ws', {
+    perMessageDeflate: true,
     open(ws) {
       connections.set(ws.id, { playerId: '', joinCode: '' })
       activeSockets.add(ws)
@@ -125,7 +126,7 @@ const app = new Elysia()
             seatCount: Number.isFinite(parsedSeatCount) && parsedSeatCount > 0 ? parsedSeatCount : 50,
             idleTimeoutSeconds: Number(payload.idleTimeoutSeconds ?? 10),
             loseOnLastCardTwo: payload.loseOnLastCardTwo !== false
-          })
+          }, { hostSpectator: Boolean(payload.hostSpectator) })
           result.room.attach(result.player.playerId, result.player.reconnectToken, ws)
           connections.set(ws.id, { playerId: result.player.playerId, joinCode: result.room.joinCode })
           ws.send(JSON.stringify({ type: 'roomJoined', payload: { joinCode: result.room.joinCode, ...result.player } }))
@@ -168,7 +169,13 @@ const app = new Elysia()
         if (!connection?.playerId || !connection.joinCode) throw new Error('Join or create a room first')
         const activeRoom = rooms.get(connection.joinCode)
         activeRoom.handle(connection.playerId, message)
-        if (message.type === 'updateRoomSettings' || message.type === 'startRound' || message.type === 'restartRound' || message.type === 'renameRoom') {
+        if (
+          message.type === 'updateRoomSettings'
+          || message.type === 'setHostSpectatorMode'
+          || message.type === 'startRound'
+          || message.type === 'restartRound'
+          || message.type === 'renameRoom'
+        ) {
           broadcastRoomList()
         }
         if (message.type === 'leaveRoom') {
@@ -208,10 +215,73 @@ const app = new Elysia()
       }
     }
   })
-  // production: serve the Vite build (ponytail: no cache headers/compression, add if traffic matters)
-  .get('/*', async ({ params }) => {
-    const file = Bun.file(resolve(webDist, params['*'] ?? ''))
-    return resolve(file.name ?? '').startsWith(webDist) && await file.exists() ? file : Bun.file(join(webDist, 'index.html'))
+  // production: serve the Vite build with caching, ETag, and byte-range support
+  .get('/*', async ({ params, request }) => {
+    const requestedPath = resolve(webDist, params['*'] ?? '')
+    const candidateFile = Bun.file(requestedPath)
+    const isStaticHit = requestedPath.startsWith(`${webDist}/`) && await candidateFile.exists()
+    const file = isStaticHit ? candidateFile : Bun.file(join(webDist, 'index.html'))
+    const relativePath = isStaticHit
+      ? requestedPath.slice(webDist.length).replace(/^\/+/, '')
+      : 'index.html'
+
+    const cacheControl = relativePath === 'index.html'
+      ? 'no-cache'
+      : relativePath.startsWith('assets/')
+        ? 'public, max-age=31536000, immutable'
+        : (relativePath.startsWith('audio/') || relativePath.startsWith('effects/') || relativePath.startsWith('cards/'))
+          ? 'public, max-age=604800'
+          : 'public, max-age=3600'
+
+    const fileSize = file.size
+    const etag = `W/"${fileSize}-${file.lastModified}"`
+    const contentType = file.type || 'application/octet-stream'
+
+    if (relativePath !== 'index.html' && request.headers.get('if-none-match') === etag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          'Cache-Control': cacheControl,
+          ETag: etag,
+          'Accept-Ranges': 'bytes'
+        }
+      })
+    }
+
+    const rangeHeader = request.headers.get('range')
+    if (rangeHeader && fileSize > 0) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+      if (match) {
+        const [, startRaw, endRaw] = match
+        const start = startRaw ? Number(startRaw) : Math.max(0, fileSize - Number(endRaw))
+        const end = startRaw && endRaw ? Math.min(fileSize - 1, Number(endRaw)) : fileSize - 1
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < fileSize) {
+          const chunk = file.slice(start, end + 1)
+          return new Response(chunk, {
+            status: 206,
+            headers: {
+              'Content-Type': contentType,
+              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+              'Content-Length': String(end - start + 1),
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': cacheControl,
+              ETag: etag
+            }
+          })
+        }
+      }
+    }
+
+    return new Response(file, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(fileSize),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': cacheControl,
+        ETag: etag
+      }
+    })
   })
   .listen({ hostname: process.env.HOST ?? '0.0.0.0', port: Number(process.env.PORT ?? 3000) })
 
