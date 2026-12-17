@@ -25,6 +25,7 @@ import {
 import { LeaderboardStore } from './leaderboard.ts'
 
 const BOMB_WINDOW_DURATION_MS = 10000
+const OPENING_TURN_MIN_SECONDS = 20
 const MAX_CHAT_HISTORY = 50
 const MAX_CHAT_LENGTH = 160
 const CHAT_COOLDOWN_MS = 500
@@ -554,7 +555,9 @@ export class Room {
     }
     this.status = 'inRound'
     this.finishIfNeeded()
-    this.scheduleTurn()
+    if (this.status === 'inRound') {
+      this.scheduleTurn(Math.max(this.settings.idleTimeoutSeconds, OPENING_TURN_MIN_SECONDS))
+    }
     this.broadcast()
   }
 
@@ -1087,6 +1090,18 @@ export class Room {
     this.broadcast()
   }
 
+  transferHostTo(playerId: string, targetPlayerId: string): void {
+    this.requireHost(playerId)
+    if (!targetPlayerId || targetPlayerId === playerId) {
+      throw new Error('Anda sudah menjadi Room Master')
+    }
+    const target = this.players.get(targetPlayerId)
+    if (!target) throw new Error('Player not found')
+    if (!target.online) throw new Error('Pemain tujuan sedang offline')
+    this.hostPlayerId = targetPlayerId
+    this.broadcast({ type: 'hostChanged', payload: { playerId: targetPlayerId, displayName: target.displayName } })
+  }
+
   cancelAfk(playerId: string): void {
     const player = this.requirePlayer(playerId)
     if (!player.afk) return
@@ -1129,6 +1144,7 @@ export class Room {
       case 'sendChat': this.sendChat(playerId, String(payload.text ?? '')); break
       case 'playSoundboard': this.playSoundboard(playerId, String(payload.clipId ?? ''), String(payload.clipName ?? '')); break
       case 'kickPlayer': this.kickPlayer(playerId, String(payload.targetPlayerId ?? '')); break
+      case 'transferHost': this.transferHostTo(playerId, String(payload.targetPlayerId ?? '')); break
       case 'leaveRoom': this.leave(playerId); break
       case 'closeRoom': this.close(playerId); break
       default: throw new Error(`Unknown action: ${message.type}`)

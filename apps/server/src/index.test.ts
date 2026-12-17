@@ -1222,3 +1222,126 @@ test('host can run room in TV spectator mode without cards or opponent-hand leak
   expect(backToTvPrivate.public.round.activePlayerId).not.toBe(host.playerId)
   ;(room as any).clearTimers()
 })
+
+test('host can transfer room master to another online player and non-hosts or offline targets are rejected', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('g1', 'Guest 1')
+  const guest2 = room.addPlayer('g2', 'Guest 2')
+
+  const hostMsgs: string[] = []
+  const g1Msgs: string[] = []
+  const g2Socket = { send() {}, close() {} }
+  room.attach(host.playerId, host.reconnectToken, { send(m: string) { hostMsgs.push(m) }, close() {} })
+  room.attach(guest1.playerId, guest1.reconnectToken, { send(m: string) { g1Msgs.push(m) }, close() {} })
+  room.attach(guest2.playerId, guest2.reconnectToken, g2Socket)
+
+  // Offline target cannot receive Room Master
+  room.detach(guest2.playerId, g2Socket)
+  expect(() => room.handle(host.playerId, { type: 'transferHost', payload: { targetPlayerId: guest2.playerId } })).toThrow('Pemain tujuan sedang offline')
+
+  // Non-host cannot transfer Room Master
+  expect(() => room.handle(guest1.playerId, { type: 'transferHost', payload: { targetPlayerId: host.playerId } })).toThrow('Host permission required')
+
+  // Host transfers Room Master to online Guest 1
+  g1Msgs.length = 0
+  room.handle(host.playerId, { type: 'transferHost', payload: { targetPlayerId: guest1.playerId } })
+
+  const afterTransfer = (room as any).toPrivate(guest1.playerId).public
+  expect(afterTransfer.hostPlayerId).toBe(guest1.playerId)
+  expect(afterTransfer.players.find((p: { playerId: string }) => p.playerId === guest1.playerId)?.isHost).toBe(true)
+  expect(afterTransfer.players.find((p: { playerId: string }) => p.playerId === host.playerId)?.isHost).toBe(false)
+  expect(g1Msgs.some((raw) => {
+    const msg = JSON.parse(raw)
+    return msg.type === 'hostChanged' && msg.payload?.playerId === guest1.playerId
+  })).toBe(true)
+
+  // Old host loses host permissions; new host (Guest 1) gains them (including updating settings)
+  expect(() => room.handle(host.playerId, { type: 'updateRoomSettings', payload: { deckCount: 2, idleTimeoutSeconds: 15, applyNow: false } })).toThrow('Host permission required')
+  room.handle(guest1.playerId, { type: 'updateRoomSettings', payload: { deckCount: 2, idleTimeoutSeconds: 15, applyNow: false } })
+  expect((room as any).toPrivate(guest1.playerId).public.settings.deckCount).toBe(2)
+
+  // TV-spectator host transferring Room Master keeps old host as TV spectator while granting host to Guest 1
+  const tvManager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room: tvRoom, player: tvHost } = tvManager.createRoom('TV Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  }, { hostSpectator: true })
+  const tvGuest = tvRoom.addPlayer('tg1', 'Player 1')
+  tvRoom.attach(tvHost.playerId, tvHost.reconnectToken, { send() {}, close() {} })
+  tvRoom.attach(tvGuest.playerId, tvGuest.reconnectToken, { send() {}, close() {} })
+
+  tvRoom.handle(tvHost.playerId, { type: 'transferHost', payload: { targetPlayerId: tvGuest.playerId } })
+  const tvState = (tvRoom as any).toPrivate(tvHost.playerId).public
+  const oldTvSeat = tvState.players.find((p: { playerId: string }) => p.playerId === tvHost.playerId)
+  const newHostSeat = tvState.players.find((p: { playerId: string }) => p.playerId === tvGuest.playerId)
+  expect(tvState.hostPlayerId).toBe(tvGuest.playerId)
+  expect(oldTvSeat?.spectatorOnly).toBe(true)
+  expect(oldTvSeat?.seatCode).toBe('TV')
+  expect(oldTvSeat?.isHost).toBe(false)
+  expect(newHostSeat?.isHost).toBe(true)
+})
+
+test('gives opening turn at least 20s on round start and reverts to configured idleTimeoutSeconds on subsequent turns', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 2,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('g1', 'Guest')
+  room.attach(host.playerId, host.reconnectToken, { send() {}, close() {} })
+  room.attach(guest.playerId, guest.reconnectToken, { send() {}, close() {} })
+
+  room.startRound(host.playerId)
+  const openingState = (room as any).toPrivate(host.playerId).public
+  const openingRemainingMs = openingState.round.turnDeadline - Date.now()
+  expect(openingRemainingMs).toBeGreaterThan(18_000)
+  expect(openingRemainingMs).toBeLessThanOrEqual(20_500)
+
+  // Replace hands with deterministic non-2 playable cards so playing advances immediately to next turn
+  const openerId = openingState.round.activePlayerId as string
+  const responderId = openerId === host.playerId ? guest.playerId : host.playerId
+  ;(room as any).players.get(openerId).hand = [
+    { id: 'op-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true },
+    { id: 'op-8h', deckIndex: 0, rank: '8', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).players.get(responderId).hand = [
+    { id: 're-6c', deckIndex: 0, rank: '6', suit: 'clubs', playable: true },
+    { id: 're-Kd', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true }
+  ]
+
+  room.play(openerId, ['op-4s'])
+  const nextState = (room as any).toPrivate(responderId).public
+  expect(nextState.round.activePlayerId).toBe(responderId)
+  const nextRemainingMs = nextState.round.turnDeadline - Date.now()
+  expect(nextRemainingMs).toBeGreaterThan(8_000)
+  expect(nextRemainingMs).toBeLessThanOrEqual(10_500)
+  ;(room as any).clearTimers()
+
+  // Larger idleTimeoutSeconds (e.g. 30s) is respected on opening turn
+  const { room: room30, player: host30 } = manager.createRoom('Host 30', {
+    deckCount: 1,
+    seatCount: 2,
+    idleTimeoutSeconds: 30,
+    loseOnLastCardTwo: true
+  })
+  const guest30 = room30.addPlayer('g30', 'Guest 30')
+  room30.attach(host30.playerId, host30.reconnectToken, { send() {}, close() {} })
+  room30.attach(guest30.playerId, guest30.reconnectToken, { send() {}, close() {} })
+
+  room30.startRound(host30.playerId)
+  const state30 = (room30 as any).toPrivate(host30.playerId).public
+  const remaining30Ms = state30.round.turnDeadline - Date.now()
+  expect(remaining30Ms).toBeGreaterThan(28_000)
+  expect(remaining30Ms).toBeLessThanOrEqual(30_500)
+  ;(room30 as any).clearTimers()
+})

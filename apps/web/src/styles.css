@@ -730,6 +730,7 @@ input:focus {
 
 .seat-meta-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
@@ -780,6 +781,35 @@ input:focus {
   border-color: #e06b65;
   background: #b74f4b;
   color: #fff6f4;
+}
+
+.seat-host-btn {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(223, 182, 110, .48);
+  background: rgba(223, 182, 110, .14);
+  color: #f6d58f;
+  font: 600 .66rem 'DM Mono', monospace;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+
+.seat-host-btn:hover:not(:disabled) {
+  border-color: #f0ca7d;
+  background: rgba(223, 182, 110, .28);
+  color: #fff5d9;
+}
+
+.seat-host-btn.confirm {
+  border-color: #f0ca7d;
+  background: #dfb66e;
+  color: #182322;
+}
+
+.seat-host-btn:disabled {
+  opacity: .42;
+  cursor: not-allowed;
 }
 
 .between-players-heading {
@@ -3694,7 +3724,8 @@ input:focus {
     height: 32px;
   }
 
-  .seat-kick-btn {
+  .seat-kick-btn,
+  .seat-host-btn {
     min-height: 30px;
     padding: 4px 10px;
   }

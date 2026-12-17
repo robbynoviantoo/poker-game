@@ -1023,20 +1023,40 @@ export function playChatMessageSound(isSelf = false): void {
 
 const MAX_SOUNDBOARD_PLAYBACK_SECONDS = 10
 const decodedClipCache = new Map<string, AudioBuffer>()
-let activeSoundboardStop: (() => void) | null = null
-let soundboardPlaySeq = 0
+const activeSoundboardStops = new Map<string, () => void>()
+const soundboardChannelSeq = new Map<string, number>()
 
-export function stopActiveSoundboardClip(): void {
-  if (activeSoundboardStop) {
-    const stop = activeSoundboardStop
-    activeSoundboardStop = null
-    stop()
-  }
+function stopSoundboardChannelOnly(channelKey: string): void {
+  const stop = activeSoundboardStops.get(channelKey)
+  if (!stop) return
+  activeSoundboardStops.delete(channelKey)
+  stop()
 }
 
-export async function playSoundboardClip(clipId: string, audioUrl?: string, fallbackVolumePercent = 100): Promise<void> {
-  const playSeq = ++soundboardPlaySeq
-  stopActiveSoundboardClip()
+export function stopActiveSoundboardClip(channelKey?: string): void {
+  if (channelKey) {
+    soundboardChannelSeq.set(channelKey, (soundboardChannelSeq.get(channelKey) ?? 0) + 1)
+    stopSoundboardChannelOnly(channelKey)
+    return
+  }
+
+  for (const key of soundboardChannelSeq.keys()) {
+    soundboardChannelSeq.set(key, (soundboardChannelSeq.get(key) ?? 0) + 1)
+  }
+  const stops = [...activeSoundboardStops.values()]
+  activeSoundboardStops.clear()
+  for (const stop of stops) stop()
+}
+
+export async function playSoundboardClip(
+  clipId: string,
+  audioUrl?: string,
+  fallbackVolumePercent = 100,
+  channelKey = '__preview__'
+): Promise<void> {
+  const playSeq = (soundboardChannelSeq.get(channelKey) ?? 0) + 1
+  soundboardChannelSeq.set(channelKey, playSeq)
+  stopSoundboardChannelOnly(channelKey)
   if (muted || volumePercent <= 0) return
   const clipPercent = getClipVolume(clipId, fallbackVolumePercent)
   const clipScale = perceptualClipGain(clipPercent)
@@ -1049,12 +1069,12 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
     let buffer = decodedClipCache.get(audioUrl)
     if (!buffer) {
       const raw = await fetchCachedArrayBuffer(audioUrl)
-      if (!raw || playSeq !== soundboardPlaySeq) return
+      if (!raw || soundboardChannelSeq.get(channelKey) !== playSeq) return
       buffer = await ctx.decodeAudioData(raw.slice(0))
       decodedClipCache.set(audioUrl, buffer)
     }
-    if (playSeq !== soundboardPlaySeq) return
-    stopActiveSoundboardClip()
+    if (soundboardChannelSeq.get(channelKey) !== playSeq) return
+    stopSoundboardChannelOnly(channelKey)
 
     const source = ctx.createBufferSource()
     source.buffer = buffer
@@ -1075,16 +1095,18 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
       try { source.stop() } catch { /* already ended */ }
       try { source.disconnect() } catch { /* ignore */ }
       try { clipGain.disconnect() } catch { /* ignore */ }
-      if (activeSoundboardStop === cleanup) activeSoundboardStop = null
+      if (activeSoundboardStops.get(channelKey) === cleanup) {
+        activeSoundboardStops.delete(channelKey)
+      }
     }
-    activeSoundboardStop = cleanup
+    activeSoundboardStops.set(channelKey, cleanup)
     source.onended = cleanup
     source.connect(clipGain)
     clipGain.connect(getMediaOutputNode(ctx))
     source.start(0, 0, Math.min(MAX_SOUNDBOARD_PLAYBACK_SECONDS, buffer.duration))
   } catch {
-    if (playSeq !== soundboardPlaySeq) return
-    stopActiveSoundboardClip()
+    if (soundboardChannelSeq.get(channelKey) !== playSeq) return
+    stopSoundboardChannelOnly(channelKey)
     const fallbackSrc = getPreloadedAssetObjectUrl(audioUrl) ?? audioUrl
     const audio = new Audio(fallbackSrc)
     audio.volume = Math.min(1, currentMediaGainValue() * clipScale)
@@ -1093,9 +1115,11 @@ export async function playSoundboardClip(clipId: string, audioUrl?: string, fall
       if (timerId !== null) window.clearTimeout(timerId)
       audio.pause()
       audio.currentTime = 0
-      if (activeSoundboardStop === cleanup) activeSoundboardStop = null
+      if (activeSoundboardStops.get(channelKey) === cleanup) {
+        activeSoundboardStops.delete(channelKey)
+      }
     }
-    activeSoundboardStop = cleanup
+    activeSoundboardStops.set(channelKey, cleanup)
     audio.onended = cleanup
     void audio.play().catch(cleanup)
     timerId = window.setTimeout(cleanup, MAX_SOUNDBOARD_PLAYBACK_SECONDS * 1000)
