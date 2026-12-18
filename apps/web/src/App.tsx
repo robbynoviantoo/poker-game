@@ -150,7 +150,8 @@ export default function App() {
   const [clipVolumes, setClipVolumes] = useState<Record<string, number>>(() => getAllClipVolumes())
   const [mutedSoundboardIds, setMutedSoundboardIds] = useState<string[]>(() => getMutedSoundboardPlayerIds())
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([])
-  const [dealingState, setDealingState] = useState<{ key: string; cardCount: number; openingTurn: boolean; stage: 'shuffling' | 'dealing' } | null>(null)
+  const [dealingState, setDealingState] = useState<{ key: string; cardCount: number; openingTurn: boolean; stage: 'shuffling' | 'dealing'; leadMs: number } | null>(null)
+  const [pendingStopShuffle, setPendingStopShuffle] = useState(false)
   const [pokerFireBurst, setPokerFireBurst] = useState<{ key: string; cards: Card[]; playerId: string; playedAt: number } | null>(null)
   const [bombBlast, setBombBlast] = useState<BombBlastState | null>(null)
   const [warisanNotice, setWarisanNotice] = useState<InheritanceResult | null>(null)
@@ -185,7 +186,7 @@ export default function App() {
   soundboardClipsRef.current = soundboardClips
   const mutedSoundboardIdsRef = useRef<string[]>([])
   mutedSoundboardIdsRef.current = mutedSoundboardIds
-  const optimisticSoundboardQueueRef = useRef<Array<{ clipId: string; at: number }>>([])
+  const pendingSoundboardClientIdsRef = useRef<Map<string, number>>(new Map())
   const suppressedServerSoundRef = useRef<{ kind: 'play'; cardKey: string; at: number } | { kind: 'pass'; at: number } | null>(null)
   const lastTurnSplashKeyRef = useRef<string | null>(null)
   const animatedRoundsRef = useRef<Set<string>>(new Set())
@@ -276,6 +277,7 @@ export default function App() {
     setQueuedSkip(false)
     setDeclinedBombKey(null)
     setRoundResultModalOpen(false)
+    setPendingStopShuffle(false)
     setLeaderboardDrawerOpen(false)
     setSettingsOpen(false)
     setRoomSettingsOpen(false)
@@ -288,7 +290,7 @@ export default function App() {
     setPokerFireBurst(null)
     setBombBlast(null)
     stopActiveSoundboardClip()
-    optimisticSoundboardQueueRef.current = []
+    pendingSoundboardClientIdsRef.current.clear()
     setWarisanNotice(null)
     setFloatingReactions([])
     setChatMessages([])
@@ -410,7 +412,7 @@ export default function App() {
         } else if (message.type === 'soundboardUpdated') {
           if (Array.isArray(message.payload)) setSoundboardClips(message.payload)
         } else if (message.type === 'roomEmote' || message.type === 'roomSoundboard') {
-          const item = message.payload as { id: string; playerId: string; displayName: string; emote?: string; clipId?: string; clipName?: string }
+          const item = message.payload as { id: string; playerId: string; displayName: string; emote?: string; clipId?: string; clipName?: string; clientPlayId?: string }
           const players = roomRef.current?.public.players ?? []
           const playerIndex = players.findIndex((p) => p.playerId === item.playerId)
           const ratio = players.length > 1 && playerIndex >= 0 ? (playerIndex + 0.5) / players.length : 0.5
@@ -428,18 +430,13 @@ export default function App() {
             driftX
           }
           if (message.type === 'roomSoundboard' && item.clipId && !mutedSoundboardIdsRef.current.includes(item.playerId)) {
-            const selfId = roomRef.current?.playerId ?? ''
             const nowAt = Date.now()
-            let isOptimisticDuplicate = false
-            if (selfId && item.playerId === selfId) {
-              const queue = optimisticSoundboardQueueRef.current.filter((entry) => nowAt - entry.at < 2500)
-              const matchIndex = queue.findIndex((entry) => entry.clipId === item.clipId)
-              if (matchIndex >= 0) {
-                queue.splice(matchIndex, 1)
-                isOptimisticDuplicate = true
+            for (const [pendingId, createdAt] of pendingSoundboardClientIdsRef.current.entries()) {
+              if (nowAt - createdAt > 30000) {
+                pendingSoundboardClientIdsRef.current.delete(pendingId)
               }
-              optimisticSoundboardQueueRef.current = queue
             }
+            const isOptimisticDuplicate = Boolean(item.clientPlayId && pendingSoundboardClientIdsRef.current.delete(item.clientPlayId))
             if (!isOptimisticDuplicate) {
               const audioUrl = `${apiBaseUrl}/api/soundboard/${item.clipId}/audio`
               const clipMeta = soundboardClipsRef.current.find((clip) => clip.id === item.clipId)
@@ -466,6 +463,7 @@ export default function App() {
         } else if (message.type === 'actionRejected') {
           setOptimisticAction(null)
           setPendingRaceAction(false)
+          setPendingStopShuffle(false)
           suppressedServerSoundRef.current = null
           const code = message.payload?.code
           if (code === 'SESSION_INVALID') {
@@ -638,7 +636,21 @@ export default function App() {
   const isHostSpectator = Boolean(currentPlayer?.spectatorOnly)
   const isPaused = Boolean(publicRoom?.round?.paused)
   const isLoser = publicRoom?.round?.loserPlayerId === displayRoom?.playerId
-  const canStartNextRound = Boolean(isLoser || isHost)
+  const designatedLoser = publicRoom?.round?.loserPlayerId
+    ? publicRoom.players.find((player) => player.playerId === publicRoom.round?.loserPlayerId) ?? null
+    : null
+  const isLoserShufflerAvailable = Boolean(
+    publicRoom?.status === 'betweenRounds'
+    && designatedLoser
+    && designatedLoser.online
+    && !designatedLoser.spectatorOnly
+  )
+  const shufflerCandidateName = isLoserShufflerAvailable ? (designatedLoser?.displayName ?? null) : null
+  const canStartNextRound = Boolean(
+    publicRoom?.status === 'betweenRounds'
+      ? (isLoserShufflerAvailable ? isLoser : isHost)
+      : isHost
+  )
   const inBombWindow = publicRoom?.round?.phase === 'bombWindow'
   const inInheritance = publicRoom?.round?.phase === 'inheritance'
   const bombWindowKey = inBombWindow && publicRoom?.round?.bombWindowDeadline
@@ -712,6 +724,7 @@ export default function App() {
       setBombBlast(null)
       setWarisanNotice(null)
       setRoundResultModalOpen(false)
+    setPendingStopShuffle(false)
       setLeaderboardDrawerOpen(false)
       return
     }
@@ -732,17 +745,30 @@ export default function App() {
     const selfIsTvSpectator = Boolean(selfInRoom?.spectatorOnly)
     const playerTurnActive = !selfIsTvSpectator && round?.phase === 'playing' && round?.activePlayerId === room.playerId && selfInRoom?.roundStatus === 'active'
 
+    const prev = prevSnapshotRef.current
+    const cameFromInteractiveShuffle = Boolean(prev && prev.roomId === pub.roomId && prev.status === 'shuffling' && pub.status === 'inRound')
+
+    if (pub.status !== 'shuffling') {
+      setPendingStopShuffle(false)
+    }
+
     let triggeredFreshDeal = false
     if (roundKey && pub.status === 'inRound' && !animatedRoundsRef.current.has(roundKey)) {
       animatedRoundsRef.current.add(roundKey)
       if (!round?.lastPlay && playCount === 0 && round?.finishedOrder.length === 0 && passedCount === 0 && (room.hand.length > 0 || selfIsTvSpectator)) {
         triggeredFreshDeal = true
         setSelectedCards([])
-        setDealingState({ key: roundKey, cardCount: room.hand.length > 0 ? room.hand.length : 12, openingTurn: Boolean(playerTurnActive), stage: 'shuffling' })
+        const leadMs = cameFromInteractiveShuffle ? 140 : SHUFFLE_LEAD_MS
+        setDealingState({
+          key: roundKey,
+          cardCount: room.hand.length > 0 ? room.hand.length : 12,
+          openingTurn: Boolean(playerTurnActive),
+          stage: cameFromInteractiveShuffle ? 'dealing' : 'shuffling',
+          leadMs
+        })
       }
     }
 
-    const prev = prevSnapshotRef.current
     if (prev && prev.roomId === pub.roomId) {
       if (roundNum !== prev.roundNumber) {
         if (bombModalTimerRef.current !== null) {
@@ -837,6 +863,7 @@ export default function App() {
           bombModalTimerRef.current = null
         }
         setRoundResultModalOpen(false)
+    setPendingStopShuffle(false)
       }
       if (pub.status === 'betweenRounds' && prev.status === 'inRound') {
         if (socket?.readyState === WebSocket.OPEN) {
@@ -968,19 +995,23 @@ export default function App() {
 
   useEffect(() => {
     if (!dealingState) return
-    const { key, cardCount } = dealingState
-    const shuffleLeadMs = SHUFFLE_LEAD_MS
+    const { key, cardCount, leadMs } = dealingState
+    const shuffleLeadMs = leadMs
     const stepMs = Math.min(48, Math.max(18, Math.floor(960 / Math.max(cardCount, 1))))
     const staggerSpanMs = Math.max(0, cardCount - 1) * stepMs
     const totalDurationMs = shuffleLeadMs + staggerSpanMs + 420
 
-    playShuffleRiffleSound()
+    if (shuffleLeadMs >= 600) {
+      playShuffleRiffleSound()
+    }
 
     const soundCount = Math.min(cardCount, 18)
     const timers: number[] = []
-    timers.push(window.setTimeout(() => {
-      setDealingState((current) => (current && current.key === key ? { ...current, stage: 'dealing' } : current))
-    }, shuffleLeadMs - 30))
+    if (shuffleLeadMs >= 600) {
+      timers.push(window.setTimeout(() => {
+        setDealingState((current) => (current && current.key === key ? { ...current, stage: 'dealing' } : current))
+      }, shuffleLeadMs - 30))
+    }
 
     for (let index = 0; index < soundCount; index += 1) {
       const delay = shuffleLeadMs + (soundCount <= 1 ? 0 : Math.round((index / (soundCount - 1)) * staggerSpanMs))
@@ -1240,7 +1271,7 @@ export default function App() {
           mutedSoundboardIds={mutedSoundboardIds}
           seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
-          onStart={() => send('startRound')}
+          onStart={() => send('startShuffle')}
           onToggleHostSpectator={(nextSpectator) => send('setHostSpectatorMode', { spectatorOnly: nextSpectator })}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
           onTransferHost={(targetPlayerId) => send('transferHost', { targetPlayerId })}
@@ -1253,10 +1284,11 @@ export default function App() {
           isHostSpectator={isHostSpectator}
           currentPlayerId={room.playerId}
           canStartNext={canStartNextRound}
+          shufflerName={shufflerCandidateName}
           mutedSoundboardIds={mutedSoundboardIds}
           seatChatBubbles={seatChatBubbles}
           onToggleMuteSoundboard={handleToggleMutePlayerSoundboard}
-          onStart={() => send('startRound')}
+          onStart={() => send('startShuffle')}
           onToggleHostSpectator={(nextSpectator) => send('setHostSpectatorMode', { spectatorOnly: nextSpectator })}
           onKickPlayer={(targetPlayerId) => send('kickPlayer', { targetPlayerId })}
           onTransferHost={(targetPlayerId) => send('transferHost', { targetPlayerId })}
@@ -1276,6 +1308,7 @@ export default function App() {
           isTurn={isTurn}
           isDealing={isDealing}
           dealStage={dealingState?.stage ?? 'shuffling'}
+          dealLeadMs={dealingState?.leadMs ?? SHUFFLE_LEAD_MS}
           inBombWindow={Boolean(inBombWindow)}
           inInheritance={Boolean(inInheritance)}
           canSetorInheritance={canSetorInheritance}
@@ -1296,16 +1329,22 @@ export default function App() {
           onPauseResume={() => send(isPaused ? 'resumeGame' : 'pauseGame')}
           onSendEmote={(emote) => send('sendEmote', { emote })}
           onPlaySoundboard={(clipId, clipName) => {
+            const clientPlayId =
+              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `sb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
             if (!mutedSoundboardIds.includes(room.playerId)) {
               const clipMeta = soundboardClips.find((clip) => clip.id === clipId)
               const nowAt = Date.now()
-              optimisticSoundboardQueueRef.current = [
-                ...optimisticSoundboardQueueRef.current.filter((entry) => nowAt - entry.at < 2500),
-                { clipId, at: nowAt }
-              ]
+              for (const [pendingId, createdAt] of pendingSoundboardClientIdsRef.current.entries()) {
+                if (nowAt - createdAt > 30000) {
+                  pendingSoundboardClientIdsRef.current.delete(pendingId)
+                }
+              }
+              pendingSoundboardClientIdsRef.current.set(clientPlayId, nowAt)
               void playSoundboardClip(clipId, `${apiBaseUrl}/api/soundboard/${clipId}/audio`, clipMeta?.volumePercent ?? 100, room.playerId)
             }
-            send('playSoundboard', { clipId, clipName })
+            send('playSoundboard', { clipId, clipName, clientPlayId })
           }}
           onChangeClipVolume={(clipId, vol) => void handleClipVolumeChange(clipId, vol)}
           onDeleteSoundboard={(clipId) => void handleDeleteSoundboardItem(clipId)}
@@ -1419,8 +1458,9 @@ export default function App() {
           room={publicRoom}
           currentPlayerId={room.playerId}
           canStartNext={canStartNextRound}
+          shufflerName={shufflerCandidateName}
           onClose={() => setRoundResultModalOpen(false)}
-          onStartNext={() => { setRoundResultModalOpen(false); send('startRound') }}
+          onStartNext={() => { setRoundResultModalOpen(false); send('startShuffle') }}
         />
       )}
       {leaderboardDrawerOpen && (
@@ -1551,6 +1591,21 @@ export default function App() {
         />
       )}
       {bombBlast && <BombExplosionOverlay blast={bombBlast} key={bombBlast.key} />}
+      {publicRoom.status === 'shuffling' && (
+        <ShuffleStageOverlay
+          room={publicRoom}
+          currentPlayerId={room.playerId}
+          isHost={isHost}
+          soundMuted={soundMuted}
+          pendingStop={pendingStopShuffle}
+          onToggleSound={toggleSound}
+          onStopShuffle={() => {
+            if (pendingStopShuffle) return
+            setPendingStopShuffle(true)
+            send('stopShuffle')
+          }}
+        />
+      )}
       <RoomChatWidget
         room={publicRoom}
         currentPlayerId={room.playerId}
@@ -1728,6 +1783,7 @@ function BetweenRounds({
   isHostSpectator,
   currentPlayerId,
   canStartNext,
+  shufflerName,
   mutedSoundboardIds,
   seatChatBubbles,
   onToggleMuteSoundboard,
@@ -1742,6 +1798,7 @@ function BetweenRounds({
   isHostSpectator: boolean
   currentPlayerId: string
   canStartNext: boolean
+  shufflerName: string | null
   mutedSoundboardIds: string[]
   seatChatBubbles?: Record<string, RoomChatMessage>
   onToggleMuteSoundboard: (playerId: string) => void
@@ -1782,7 +1839,13 @@ function BetweenRounds({
           <p className="tv-mode-note">{text.room.tvLobbyNotice}</p>
         )}
         <div className="welcome-actions">
-          {canStartNext ? <button className="primary-button" onClick={onStart}>{text.room.nextRoundButton}</button> : <p className="muted">{text.room.waitingHostRestart}</p>}
+          {canStartNext ? (
+            <button className="primary-button" onClick={onStart}>{text.room.nextRoundButton}</button>
+          ) : (
+            <p className="muted">
+              {shufflerName ? text.room.waitingLoserShuffle(shufflerName) : text.room.waitingHostRestart}
+            </p>
+          )}
           {isHost && (
             <button
               type="button"
@@ -1805,7 +1868,7 @@ function BetweenRounds({
   )
 }
 
-function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStartNext }: { room: PublicRoomState; currentPlayerId: string; canStartNext: boolean; onClose: () => void; onStartNext: () => void }) {
+function RoundResultModal({ room, currentPlayerId, canStartNext, shufflerName, onClose, onStartNext }: { room: PublicRoomState; currentPlayerId: string; canStartNext: boolean; shufflerName: string | null; onClose: () => void; onStartNext: () => void }) {
   const round = room.round
   if (!round) return null
   const loser = room.players.find((p) => p.playerId === round.loserPlayerId)
@@ -1847,6 +1910,9 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, onClose, onStar
           </div>
         )}
         <RoundHandsReveal room={room} currentPlayerId={currentPlayerId} compact />
+        {!canStartNext && shufflerName && (
+          <p className="muted modal-shuffler-note">{text.room.waitingLoserShuffle(shufflerName)}</p>
+        )}
         <div className="modal-actions">
           <button className="primary-button" onClick={onClose}>{text.room.toLeaderboardButton}</button>
           {canStartNext && <button className="ghost-button" onClick={onStartNext}>{text.room.nextRoundButton}</button>}
@@ -2072,6 +2138,172 @@ function BombExplosionOverlay({ blast }: { blast: BombBlastState }) {
       </div>
     </div>
   )
+  return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay
+}
+
+function ShuffleStageOverlay({
+  room,
+  currentPlayerId,
+  isHost,
+  soundMuted,
+  pendingStop,
+  onToggleSound,
+  onStopShuffle
+}: {
+  room: PublicRoomState
+  currentPlayerId: string
+  isHost: boolean
+  soundMuted: boolean
+  pendingStop: boolean
+  onToggleSound: () => void
+  onStopShuffle: () => void
+}) {
+  const [shuffleCount, setShuffleCount] = useState(1)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+
+  const shuffler = room.players.find((player) => player.playerId === room.shufflerPlayerId) ?? null
+  const shufflerName = shuffler?.displayName ?? 'Pemain'
+  const isShuffler = room.shufflerPlayerId === currentPlayerId
+  const shufflerUnavailable = !shuffler || !shuffler.online || Boolean(shuffler.spectatorOnly)
+  const canTakeOver = isHost && !isShuffler && shufflerUnavailable
+  const isLoserShuffler = Boolean(room.lastLoserPlayerId && room.shufflerPlayerId === room.lastLoserPlayerId)
+  const readyPlayers = room.players.filter((player) => player.online && !player.spectatorOnly)
+
+  useEffect(() => {
+    const startedAt = room.shuffleStartedAt ?? Date.now()
+    const syncClock = () => {
+      const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+      setElapsedSeconds(secs)
+    }
+    syncClock()
+    const clockTimer = window.setInterval(syncClock, 250)
+
+    playShuffleRiffleSound()
+    const riffleTimer = window.setInterval(() => {
+      setShuffleCount((prev) => prev + 1)
+      playShuffleRiffleSound()
+    }, SHUFFLE_LEAD_MS)
+
+    return () => {
+      window.clearInterval(clockTimer)
+      window.clearInterval(riffleTimer)
+    }
+  }, [room.roomId, room.shuffleStartedAt])
+
+  const overlay = (
+    <section className="shuffle-page-overlay" role="dialog" aria-modal="true" aria-labelledby="shuffle-page-title">
+      <div className="shuffle-page-felt-glow" aria-hidden="true" />
+      <div className="shuffle-page-watermark" aria-hidden="true">LSI POKER</div>
+
+      <header className="shuffle-page-header">
+        <div className="shuffle-page-room-pills">
+          <span className="status-pill online">{room.displayName}</span>
+          <span className="status-pill">{text.room.roomConfigSummary(room.settings.deckCount, room.settings.idleTimeoutSeconds)}</span>
+          <span className="status-pill">{text.room.shuffleReadyPlayers(readyPlayers.length)}</span>
+        </div>
+        <button
+          type="button"
+          className="ghost-button shuffle-sound-toggle"
+          onClick={onToggleSound}
+          aria-pressed={!soundMuted}
+          title={soundMuted ? text.room.soundOff : text.room.soundOn}
+        >
+          <SpeakerIcon muted={soundMuted} />
+          <span>{soundMuted ? text.room.soundOff : text.room.soundOn}</span>
+        </button>
+      </header>
+
+      <div className="shuffle-page-center">
+        <div className="shuffle-shuffler-banner">
+          <span className={`shuffle-role-pill ${isLoserShuffler ? 'loser' : 'host'}`}>
+            {isLoserShuffler ? <LoserBadgeIcon /> : <CrownIcon />}
+            <span>{isLoserShuffler ? text.room.shuffleRoleLoserBadge : text.room.shuffleRoleHostBadge}</span>
+          </span>
+          <h1 id="shuffle-page-title" className="shuffle-hero-title">
+            {isShuffler ? text.room.shuffleHeroSelfTitle : text.room.shuffleHeroOtherTitle(shufflerName)}
+          </h1>
+          <p className="shuffle-hero-sub">
+            {shufflerUnavailable
+              ? text.room.shuffleOfflineHint(shufflerName)
+              : isShuffler
+                ? text.room.shuffleSelfHint
+                : text.room.shuffleOtherHint(shufflerName)}
+          </p>
+        </div>
+
+        <div className="shuffle-arena" aria-hidden="true">
+          <span className="shuffle-arena-ring" />
+          <span className="deck-felt-shadow is-looping" />
+          <div className="shuffle-orbit-layer">
+            {Array.from({ length: 6 }).map((_, orbitIdx) => (
+              <span
+                key={orbitIdx}
+                className={`card-back shuffle-orbit-card orbit-${orbitIdx}`}
+                style={{ '--orbit-idx': orbitIdx } as CSSProperties}
+              />
+            ))}
+          </div>
+          <div className="deck-stack shuffling-loop">
+            {Array.from({ length: 14 }).map((_, idx) => {
+              const isRight = idx % 2 === 1
+              const pairIdx = Math.floor(idx / 2)
+              const cardStyle = {
+                '--layer': idx,
+                '--pair-idx': pairIdx,
+                '--riffle-shift': `${(6 - pairIdx) * 2.4}px`,
+                zIndex: idx + 1
+              } as CSSProperties
+              return (
+                <span
+                  key={idx}
+                  className={`card-back ${isRight ? 'packet-right' : 'packet-left'}`}
+                  style={cardStyle}
+                />
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="shuffle-telemetry-pill">
+          <span className="shuffle-live-dot" aria-hidden="true" />
+          <span>{text.room.shuffleCountLabel(shuffleCount, elapsedSeconds)}</span>
+        </div>
+      </div>
+
+      <footer className="shuffle-page-actions">
+        {(isShuffler || canTakeOver) ? (
+          <button
+            type="button"
+            className="primary-button shuffle-stop-btn"
+            disabled={pendingStop}
+            onClick={onStopShuffle}
+          >
+            {pendingStop
+              ? text.room.stoppingShuffleButton
+              : canTakeOver
+                ? text.room.takeOverShuffleButton
+                : text.room.stopShuffleButton}
+          </button>
+        ) : (
+          <div className="shuffle-waiting-footer">
+            <span className="shuffle-waiting-note">{text.room.shuffleOtherHint(shufflerName)}</span>
+          </div>
+        )}
+        <div className="shuffle-waiting-roster" aria-label={text.room.players}>
+          {readyPlayers.map((player) => (
+            <span
+              key={player.playerId}
+              className={`shuffle-roster-chip ${player.playerId === room.shufflerPlayerId ? 'shuffler' : ''}`}
+            >
+              <span className="shuffle-roster-seat">{player.seatCode}</span>
+              <span>{player.displayName}</span>
+            </span>
+          ))}
+        </div>
+      </footer>
+    </section>
+  )
+
   return typeof document !== 'undefined' ? createPortal(overlay, document.body) : overlay
 }
 
@@ -2507,7 +2739,7 @@ function SeatGrid({
   )
 }
 
-function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, seatChatBubbles, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onTransferHost, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; seatChatBubbles?: Record<string, RoomChatMessage>; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onTransferHost: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
+function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, dealLeadMs, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, seatChatBubbles, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onTransferHost, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; dealLeadMs: number; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; seatChatBubbles?: Record<string, RoomChatMessage>; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onTransferHost: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
   const play = room.round?.lastPlay
   const history = room.round?.playHistory ?? []
   const playerNames = useMemo(
@@ -3085,7 +3317,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                     const slotStyle = {
                       '--fan-rotate': fanRotate,
                       '--fan-y': fanY,
-                      ...(isDealing ? { '--deal-delay': `${SHUFFLE_LEAD_MS + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
+                      ...(isDealing ? { '--deal-delay': `${dealLeadMs + index * dealStepMs}ms`, '--deal-tilt': `${((index % 5) - 2) * 3}deg` } : {})
                     } as CSSProperties
                     return (
                       <div

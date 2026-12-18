@@ -2,7 +2,13 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test } from 'bun:test'
 import { evaluateCombination, RANKS, SUITS } from '@pokeran/game'
-import { encodePcmWav, getCardVoiceClipKey } from '../../web/src/audio/soundEffects.ts'
+import {
+  encodePcmWav,
+  getCardVoiceClipKey,
+  getSoundboardActiveChannelKeys,
+  playSoundboardClip,
+  stopActiveSoundboardClip
+} from '../../web/src/audio/soundEffects.ts'
 import { RoomManager } from './rooms.ts'
 import { SoundboardStore } from './soundboard.ts'
 
@@ -1452,10 +1458,265 @@ test('uses n-player point leaderboard (n - rank, 0 for loser), removes departed 
   expect(afterLeaveBoard[0].points).toBe(7)
   expect((room as any).toPrivate(players[1].playerId).public.topLeaderPlayerId).toBe(players[1].playerId)
 
-  // Host (P2 or whoever) or P2 transferred host / kicking P3 removes P3 from leaderboard too
-  room.transferHostTo((room as any).toPrivate(players[1].playerId).public.hostPlayerId, players[1].playerId)
+  // Ensure P2 becomes host if random transfer picked someone else, then kick P3 -> removes P3 from leaderboard too
+  const currentHostAfterLeave = (room as any).toPrivate(players[1].playerId).public.hostPlayerId
+  if (currentHostAfterLeave !== players[1].playerId) {
+    room.transferHostTo(currentHostAfterLeave, players[1].playerId)
+  }
   room.kickPlayer(players[1].playerId, players[2].playerId)
   const afterKickBoard = room.getLeaderboard() as Array<{ playerId: string }>
   expect(afterKickBoard.some((row) => row.playerId === players[2].playerId)).toBe(false)
   ;(room as any).clearTimers()
+})
+
+test('interactive shuffling keeps cards shuffling until the last loser stops shuffling (with host fallback when offline)', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest1 = room.addPlayer('g1', 'Guest 1')
+  const guest2 = room.addPlayer('g2', 'Guest 2')
+  const hostSocket = { send() {}, close() {} }
+  const g1Socket = { send() {}, close() {} }
+  const g2Socket = { send() {}, close() {} }
+  room.attach(host.playerId, host.reconnectToken, hostSocket)
+  room.attach(guest1.playerId, guest1.reconnectToken, g1Socket)
+  room.attach(guest2.playerId, guest2.reconnectToken, g2Socket)
+
+  // Lobby (Round 1): only host starts shuffle, then stays in 'shuffling' until host calls stopShuffle
+  expect(() => room.handle(guest1.playerId, { type: 'startShuffle' })).toThrow('Host permission required')
+  room.handle(host.playerId, { type: 'startShuffle' })
+
+  const shufflingR1 = (room as any).toPrivate(host.playerId).public
+  expect(shufflingR1.status).toBe('shuffling')
+  expect(shufflingR1.shufflerPlayerId).toBe(host.playerId)
+  expect(() => room.handle(guest1.playerId, { type: 'stopShuffle' })).toThrow()
+
+  room.handle(host.playerId, { type: 'stopShuffle' })
+  const activeR1 = (room as any).toPrivate(host.playerId).public
+  expect(activeR1.status).toBe('inRound')
+  expect(activeR1.shufflerPlayerId).toBeNull()
+
+  // Complete Round 1 so Guest 1 is the loser
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [{ id: 'g2-6c', deckIndex: 0, rank: '6', suit: 'clubs', playable: true }]
+  ;(room as any).players.get(guest1.playerId).hand = [
+    { id: 'g1-9h', deckIndex: 0, rank: '9', suit: 'hearts', playable: true },
+    { id: 'g1-Kd', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(host.playerId, ['h-4s'])
+  if ((room as any).round?.phase === 'inheritance') {
+    ;(room as any).resolveInheritance()
+  }
+  ;(room as any).round.activePlayerId = guest2.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(guest2.playerId, ['g2-6c'])
+
+  const afterR1 = (room as any).toPrivate(guest1.playerId).public
+  expect(afterR1.status).toBe('betweenRounds')
+  expect(afterR1.lastLoserPlayerId).toBe(guest1.playerId)
+
+  // Round 2: ONLY online last loser (Guest 1) can start and stop shuffling
+  expect(() => room.handle(host.playerId, { type: 'startShuffle' })).toThrow()
+  room.handle(guest1.playerId, { type: 'startShuffle' })
+
+  const shufflingR2 = (room as any).toPrivate(host.playerId).public
+  expect(shufflingR2.status).toBe('shuffling')
+  expect(shufflingR2.shufflerPlayerId).toBe(guest1.playerId)
+  expect(() => room.handle(host.playerId, { type: 'stopShuffle' })).toThrow()
+
+  room.handle(guest1.playerId, { type: 'stopShuffle' })
+  const activeR2 = (room as any).toPrivate(guest1.playerId)
+  expect(activeR2.public.status).toBe('inRound')
+  expect(activeR2.public.round.roundNumber).toBe(2)
+  expect(activeR2.hand.length).toBeGreaterThan(0)
+
+  // End Round 2 with Guest 2 as loser, then simulate Guest 2 disconnecting mid-shuffle -> Host can take over
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h2-4d', deckIndex: 0, rank: '4', suit: 'diamonds', playable: true }]
+  ;(room as any).players.get(guest1.playerId).hand = [{ id: 'g12-7s', deckIndex: 0, rank: '7', suit: 'spades', playable: true }]
+  ;(room as any).players.get(guest2.playerId).hand = [
+    { id: 'g22-10c', deckIndex: 0, rank: '10', suit: 'clubs', playable: true },
+    { id: 'g22-Ah', deckIndex: 0, rank: 'A', suit: 'hearts', playable: true }
+  ]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(host.playerId, ['h2-4d'])
+  if ((room as any).round?.phase === 'inheritance') {
+    ;(room as any).resolveInheritance()
+  }
+  ;(room as any).round.activePlayerId = guest1.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+  room.play(guest1.playerId, ['g12-7s'])
+
+  room.handle(guest2.playerId, { type: 'startShuffle' })
+  expect((room as any).toPrivate(host.playerId).public.status).toBe('shuffling')
+  room.detach(guest2.playerId, g2Socket)
+  // Offline shuffler allows Host to take over and deal remaining eligible players
+  room.handle(host.playerId, { type: 'stopShuffle' })
+  const activeR3 = (room as any).toPrivate(host.playerId).public
+  expect(activeR3.status).toBe('inRound')
+  expect(activeR3.round.roundNumber).toBe(3)
+  ;(room as any).clearTimers()
+})
+
+test('room soundboard broadcasts clientPlayId and distinct playerId per sender', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const guest = room.addPlayer('g1', 'Guest 1')
+  const received: Array<{ type: string; payload: any }> = []
+  const hostSocket = {
+    send(raw: string) {
+      received.push(JSON.parse(raw))
+    },
+    close() {}
+  }
+  const guestSocket = { send() {}, close() {} }
+  room.attach(host.playerId, host.reconnectToken, hostSocket)
+  room.attach(guest.playerId, guest.reconnectToken, guestSocket)
+
+  room.handle(host.playerId, {
+    type: 'playSoundboard',
+    payload: { clipId: 'clip-a', clipName: 'Horn', clientPlayId: 'client-uuid-1' }
+  })
+  room.handle(guest.playerId, {
+    type: 'playSoundboard',
+    payload: { clipId: 'clip-b', clipName: 'Drum', clientPlayId: 'client-uuid-2' }
+  })
+
+  const events = received.filter((msg) => msg.type === 'roomSoundboard')
+  expect(events.length).toBe(2)
+  expect(events[0].payload.playerId).toBe(host.playerId)
+  expect(events[0].payload.clipId).toBe('clip-a')
+  expect(events[0].payload.clientPlayId).toBe('client-uuid-1')
+  expect(events[1].payload.playerId).toBe(guest.playerId)
+  expect(events[1].payload.clipId).toBe('clip-b')
+  expect(events[1].payload.clientPlayId).toBe('client-uuid-2')
+  ;(room as any).clearTimers()
+})
+
+test('playSoundboardClip mixes multiple players concurrently and restarts only the spamming player', async () => {
+  const prevWindow = (globalThis as any).window
+  const prevFetch = globalThis.fetch
+  const createdSources: Array<{ started: boolean; stopped: boolean; startArgs: number[] }> = []
+  let decodeCount = 0
+  let resumeCount = 0
+
+  class MockAudioContext {
+    state: AudioContextState = 'suspended'
+    currentTime = 0
+    destination = {}
+
+    async resume() {
+      this.state = 'running'
+      resumeCount += 1
+    }
+
+    async decodeAudioData(_raw: ArrayBuffer) {
+      decodeCount += 1
+      return { duration: 4 }
+    }
+
+    createDynamicsCompressor() {
+      const param = () => ({ setValueAtTime() {} })
+      return {
+        threshold: param(),
+        knee: param(),
+        ratio: param(),
+        attack: param(),
+        release: param(),
+        connect() {},
+        disconnect() {}
+      }
+    }
+
+    createGain() {
+      return {
+        gain: { value: 1, setValueAtTime() {}, setTargetAtTime() {} },
+        connect() {},
+        disconnect() {}
+      }
+    }
+
+    createBufferSource() {
+      const source = {
+        buffer: null as any,
+        onended: null as (() => void) | null,
+        started: false,
+        stopped: false,
+        startArgs: [] as number[],
+        start(...args: number[]) {
+          source.started = true
+          source.startArgs = args
+        },
+        stop() {
+          source.stopped = true
+        },
+        connect() {},
+        disconnect() {}
+      }
+      createdSources.push(source)
+      return source
+    }
+  }
+
+  ;(globalThis as any).window = {
+    AudioContext: MockAudioContext,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout
+  }
+  globalThis.fetch = (async () => ({
+    ok: true,
+    arrayBuffer: async () => new ArrayBuffer(16)
+  })) as any
+
+  try {
+    // Two players trigger the same uncached URL concurrently: both mix, single decode
+    await Promise.all([
+      playSoundboardClip('clip-shared', 'http://localhost/api/soundboard/clip-shared/audio?v=1', 100, 'player-1'),
+      playSoundboardClip('clip-shared', 'http://localhost/api/soundboard/clip-shared/audio?v=1', 100, 'player-2')
+    ])
+
+    expect(resumeCount).toBeGreaterThanOrEqual(1)
+    expect(decodeCount).toBe(1)
+    expect(createdSources.length).toBe(2)
+    expect(createdSources[0].started).toBe(true)
+    expect(createdSources[0].stopped).toBe(false)
+    expect(createdSources[1].started).toBe(true)
+    expect(createdSources[1].stopped).toBe(false)
+    expect(getSoundboardActiveChannelKeys().sort()).toEqual(['player-1', 'player-2'])
+
+    // Player 1 spams: only player-1 restarts from 0s; player-2 stays untouched
+    await playSoundboardClip('clip-other', 'http://localhost/api/soundboard/clip-other/audio?v=1', 100, 'player-1')
+    expect(createdSources.length).toBe(3)
+    expect(createdSources[0].stopped).toBe(true)
+    expect(createdSources[1].stopped).toBe(false)
+    expect(createdSources[2].started).toBe(true)
+    expect(createdSources[2].stopped).toBe(false)
+    expect(createdSources[2].startArgs).toEqual([0, 0, 4])
+    expect(getSoundboardActiveChannelKeys().sort()).toEqual(['player-1', 'player-2'])
+
+    // Muting player-1 stops only player-1
+    stopActiveSoundboardClip('player-1')
+    expect(createdSources[2].stopped).toBe(true)
+    expect(createdSources[1].stopped).toBe(false)
+    expect(getSoundboardActiveChannelKeys()).toEqual(['player-2'])
+  } finally {
+    stopActiveSoundboardClip()
+    ;(globalThis as any).window = prevWindow
+    globalThis.fetch = prevFetch
+  }
 })

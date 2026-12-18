@@ -1023,8 +1023,39 @@ export function playChatMessageSound(isSelf = false): void {
 
 const MAX_SOUNDBOARD_PLAYBACK_SECONDS = 10
 const decodedClipCache = new Map<string, AudioBuffer>()
+const decodingClipPromises = new Map<string, Promise<AudioBuffer | null>>()
 const activeSoundboardStops = new Map<string, () => void>()
 const soundboardChannelSeq = new Map<string, number>()
+
+async function decodeSoundboardBuffer(ctx: AudioContext, audioUrl: string): Promise<AudioBuffer | null> {
+  const cached = decodedClipCache.get(audioUrl)
+  if (cached) return cached
+
+  const pending = decodingClipPromises.get(audioUrl)
+  if (pending) return pending
+
+  let promise: Promise<AudioBuffer | null> | null = null
+  promise = (async () => {
+    try {
+      const raw = await fetchCachedArrayBuffer(audioUrl)
+      if (!raw) return null
+      const decoded = await ctx.decodeAudioData(raw.slice(0))
+      decodedClipCache.set(audioUrl, decoded)
+      return decoded
+    } finally {
+      if (decodingClipPromises.get(audioUrl) === promise) {
+        decodingClipPromises.delete(audioUrl)
+      }
+    }
+  })()
+
+  decodingClipPromises.set(audioUrl, promise)
+  return promise
+}
+
+export function getSoundboardActiveChannelKeys(): string[] {
+  return [...activeSoundboardStops.keys()]
+}
 
 function stopSoundboardChannelOnly(channelKey: string): void {
   const stop = activeSoundboardStops.get(channelKey)
@@ -1035,8 +1066,18 @@ function stopSoundboardChannelOnly(channelKey: string): void {
 
 export function stopActiveSoundboardClip(channelKey?: string): void {
   if (channelKey) {
-    soundboardChannelSeq.set(channelKey, (soundboardChannelSeq.get(channelKey) ?? 0) + 1)
-    stopSoundboardChannelOnly(channelKey)
+    const prefix = `${channelKey}:`
+    const matchedKeys = new Set<string>([channelKey])
+    for (const key of soundboardChannelSeq.keys()) {
+      if (key.startsWith(prefix)) matchedKeys.add(key)
+    }
+    for (const key of activeSoundboardStops.keys()) {
+      if (key.startsWith(prefix)) matchedKeys.add(key)
+    }
+    for (const key of matchedKeys) {
+      soundboardChannelSeq.set(key, (soundboardChannelSeq.get(key) ?? 0) + 1)
+      stopSoundboardChannelOnly(key)
+    }
     return
   }
 
@@ -1066,14 +1107,20 @@ export async function playSoundboardClip(
   if (!ctx) return
 
   try {
-    let buffer = decodedClipCache.get(audioUrl)
-    if (!buffer) {
-      const raw = await fetchCachedArrayBuffer(audioUrl)
-      if (!raw || soundboardChannelSeq.get(channelKey) !== playSeq) return
-      buffer = await ctx.decodeAudioData(raw.slice(0))
-      decodedClipCache.set(audioUrl, buffer)
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume()
+      } catch {
+        /* ignore resume error; playback/fallback handles below */
+      }
+      if (soundboardChannelSeq.get(channelKey) !== playSeq) return
     }
+
+    const buffer = await decodeSoundboardBuffer(ctx, audioUrl)
     if (soundboardChannelSeq.get(channelKey) !== playSeq) return
+    if (!buffer) {
+      throw new Error('Soundboard buffer unavailable')
+    }
     stopSoundboardChannelOnly(channelKey)
 
     const source = ctx.createBufferSource()

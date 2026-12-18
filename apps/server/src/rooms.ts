@@ -87,6 +87,8 @@ export class Room {
   private roundNumber = 0
   private settings: RoomSettings
   private pendingSettings: RoomSettingsPatch | null = null
+  private shufflerPlayerId: string | null = null
+  private shuffleStartedAt: number | null = null
   private topLeaderPlayerId: string | null = null
   private lastLoserPlayerId: string | null = null
   private readonly chatHistory: RoomChatMessage[] = []
@@ -310,6 +312,7 @@ export class Room {
         return
       }
     }
+    this.reconcileShufflingState()
     this.broadcast()
   }
 
@@ -467,17 +470,73 @@ export class Room {
     }
 
     this.leaderboard.removePlayer(this.id, targetPlayerId)
+    if (this.status === 'shuffling' && targetPlayerId === this.shufflerPlayerId) {
+      this.shufflerPlayerId = this.players.has(this.hostPlayerId) ? this.hostPlayerId : null
+    }
+    this.reconcileShufflingState()
     this.refreshHallOfFame()
     this.broadcastEvent({ type: 'roomLeaderboard', payload: this.getLeaderboard() })
     this.broadcast({ type: 'playerRemoved', payload: { playerId: targetPlayerId, displayName: target.displayName } })
   }
 
   startRound(playerId: string): void {
-    if (this.status === 'inRound') throw new Error('Round already running')
+    if (this.status === 'inRound' || this.status === 'shuffling') throw new Error('Round already running')
     if (this.roundNumber > 0 && playerId !== this.hostPlayerId && playerId !== this.round?.loserPlayerId) {
       throw new Error('Only the loser or host can start the next round')
     }
     this.beginRound()
+  }
+
+  startShuffle(playerId: string): void {
+    if (this.status === 'inRound' || this.status === 'shuffling') throw new Error('Round already running')
+    const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
+    if (eligible.length < 2) throw new Error('At least two online players are required')
+
+    const lastLoser = this.roundNumber > 0 && this.lastLoserPlayerId
+      ? this.players.get(this.lastLoserPlayerId)
+      : undefined
+    const canLoserShuffle = Boolean(lastLoser && lastLoser.online && !lastLoser.spectatorOnly)
+
+    if (canLoserShuffle && lastLoser) {
+      if (playerId !== lastLoser.playerId) {
+        throw new Error(`Hanya ${lastLoser.displayName} (yang kalah terakhir) yang mengocok kartu`)
+      }
+      this.shufflerPlayerId = lastLoser.playerId
+    } else {
+      this.requireHost(playerId)
+      this.shufflerPlayerId = this.hostPlayerId
+    }
+
+    this.status = 'shuffling'
+    this.shuffleStartedAt = this.now()
+    this.broadcast()
+  }
+
+  stopShuffle(playerId: string): void {
+    if (this.status !== 'shuffling') throw new Error('Tidak sedang mengocok kartu')
+    const shuffler = this.shufflerPlayerId ? this.players.get(this.shufflerPlayerId) : undefined
+    const shufflerUnavailable = !shuffler || !shuffler.online || Boolean(shuffler.spectatorOnly)
+    const allowed = playerId === this.shufflerPlayerId || (playerId === this.hostPlayerId && shufflerUnavailable)
+    if (!allowed) {
+      throw new Error('Hanya pengocok kartu yang dapat memberhentikan pengocokan')
+    }
+    this.shufflerPlayerId = null
+    this.shuffleStartedAt = null
+    this.beginRound()
+  }
+
+  private reconcileShufflingState(): void {
+    if (this.status !== 'shuffling') return
+    const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
+    if (eligible.length < 2) {
+      this.status = this.roundNumber > 0 ? 'betweenRounds' : 'lobby'
+      this.shufflerPlayerId = null
+      this.shuffleStartedAt = null
+      return
+    }
+    if (!this.shufflerPlayerId || !this.players.has(this.shufflerPlayerId)) {
+      this.shufflerPlayerId = this.players.has(this.hostPlayerId) ? this.hostPlayerId : eligible[0].playerId
+    }
   }
 
   restartRound(playerId: string): void {
@@ -489,6 +548,8 @@ export class Room {
   }
 
   private beginRound(): void {
+    this.shufflerPlayerId = null
+    this.shuffleStartedAt = null
     this.applyPendingSettings()
     const eligible = [...this.players.values()].filter((player) => player.online && !player.spectatorOnly)
     if (eligible.length < 2) throw new Error('At least two online players are required')
@@ -1073,6 +1134,7 @@ export class Room {
         }
       }
       this.refreshHallOfFame()
+      this.reconcileShufflingState()
       this.broadcast()
       return
     }
@@ -1131,6 +1193,8 @@ export class Room {
         this.setHostSpectatorMode(playerId, Boolean(payload.spectatorOnly))
         break
       case 'startRound': this.startRound(playerId); break
+      case 'startShuffle': this.startShuffle(playerId); break
+      case 'stopShuffle': this.stopShuffle(playerId); break
       case 'restartRound': this.restartRound(playerId); break
       case 'pauseGame': this.pauseGame(playerId); break
       case 'resumeGame': this.resumeGame(playerId); break
@@ -1141,7 +1205,7 @@ export class Room {
       case 'getRoomLeaderboard': this.sendTo(playerId, { type: 'roomLeaderboard', payload: this.getLeaderboard() }); break
       case 'sendEmote': this.sendEmote(playerId, String(payload.emote ?? '')); break
       case 'sendChat': this.sendChat(playerId, String(payload.text ?? '')); break
-      case 'playSoundboard': this.playSoundboard(playerId, String(payload.clipId ?? ''), String(payload.clipName ?? '')); break
+      case 'playSoundboard': this.playSoundboard(playerId, String(payload.clipId ?? ''), String(payload.clipName ?? ''), typeof payload.clientPlayId === 'string' ? payload.clientPlayId : undefined); break
       case 'kickPlayer': this.kickPlayer(playerId, String(payload.targetPlayerId ?? '')); break
       case 'transferHost': this.transferHostTo(playerId, String(payload.targetPlayerId ?? '')); break
       case 'leaveRoom': this.leave(playerId); break
@@ -1571,6 +1635,8 @@ export class Room {
       settings: this.settings,
       pendingSettings: this.pendingSettings,
       hostPlayerId: this.hostPlayerId,
+      shufflerPlayerId: this.shufflerPlayerId,
+      shuffleStartedAt: this.shuffleStartedAt,
       topLeaderPlayerId: this.topLeaderPlayerId,
       lastLoserPlayerId: this.lastLoserPlayerId,
       players: [...this.players.values()].map((player) => ({
@@ -1675,10 +1741,11 @@ export class Room {
     })
   }
 
-  playSoundboard(playerId: string, rawClipId: string, rawClipName: string): void {
+  playSoundboard(playerId: string, rawClipId: string, rawClipName: string, rawClientPlayId?: string): void {
     const player = this.requirePlayer(playerId)
     const clipId = rawClipId.trim().slice(0, 64)
     const clipName = rawClipName.trim().slice(0, 32)
+    const clientPlayId = rawClientPlayId ? rawClientPlayId.trim().slice(0, 64) : undefined
     if (!clipId) throw new Error('Soundboard clip is required')
     this.broadcastEvent({
       type: 'roomSoundboard',
@@ -1688,6 +1755,7 @@ export class Room {
         displayName: player.displayName,
         clipId,
         clipName: clipName || clipId,
+        ...(clientPlayId ? { clientPlayId } : {}),
         sentAt: Date.now()
       }
     })

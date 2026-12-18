@@ -5857,6 +5857,381 @@ input:focus {
   font-size: .82rem;
 }
 
+/* Full-Page Responsive Interactive Shuffle Stage */
+.modal-shuffler-note {
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: .86rem;
+}
+
+.shuffle-page-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 110;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: clamp(14px, 2.8vw, 28px);
+  padding-top: calc(clamp(14px, 2.8vw, 28px) + env(safe-area-inset-top));
+  padding-bottom: calc(clamp(16px, 3vh, 28px) + env(safe-area-inset-bottom));
+  background:
+    radial-gradient(circle at 50% 46%, rgba(32, 92, 69, .95) 0%, rgba(16, 46, 37, .97) 44%, rgba(9, 17, 20, .99) 100%);
+  overflow: hidden;
+  box-sizing: border-box;
+  animation: modalFade .22s ease both;
+}
+
+.shuffle-page-felt-glow {
+  position: absolute;
+  inset: -12%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 50% 48%, rgba(223, 182, 110, .14) 0%, rgba(223, 182, 110, 0) 48%);
+  animation: shuffleAmbientPulse 2.6s ease-in-out infinite alternate;
+}
+
+.shuffle-page-watermark {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  font-family: 'Cinzel', Georgia, serif;
+  font-size: clamp(2.4rem, 9vw, 6.4rem);
+  font-weight: 800;
+  letter-spacing: .16em;
+  color: rgba(255, 240, 205, .04);
+}
+
+.shuffle-page-header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.shuffle-page-room-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shuffle-sound-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 7px 12px;
+  font-size: .78rem;
+  border-radius: 999px;
+}
+
+.shuffle-page-center {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: clamp(14px, 2.8vh, 26px);
+  min-height: 0;
+  text-align: center;
+}
+
+.shuffle-shuffler-banner {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  max-width: min(620px, 100%);
+}
+
+.shuffle-role-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(223, 182, 110, .52);
+  background: rgba(223, 182, 110, .14);
+  color: #f6d58f;
+  font: 700 .72rem 'DM Mono', monospace;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.shuffle-role-pill.loser {
+  border-color: rgba(245, 116, 108, .64);
+  background: rgba(206, 62, 54, .2);
+  color: #ffd0ca;
+}
+
+.shuffle-hero-title {
+  margin: 0;
+  font-size: clamp(1.45rem, 4.4vw, 2.55rem);
+  letter-spacing: -.04em;
+  line-height: 1.12;
+  color: #fff6e6;
+  text-shadow: 0 8px 26px rgba(0, 0, 0, .42);
+}
+
+.shuffle-hero-sub {
+  margin: 0;
+  max-width: 500px;
+  color: #b7ccc7;
+  font-size: clamp(.82rem, 2.2vw, .96rem);
+  line-height: 1.45;
+}
+
+.shuffle-arena {
+  position: relative;
+  width: min(460px, 92vw);
+  height: clamp(176px, 30dvh, 270px);
+  display: grid;
+  place-items: center;
+  perspective: 1100px;
+  --shuffle-card-w: clamp(82px, 15vw, 122px);
+  --shuffle-card-h: clamp(116px, 21vw, 172px);
+}
+
+.shuffle-arena-ring {
+  position: absolute;
+  width: clamp(180px, 42vw, 310px);
+  height: clamp(180px, 42vw, 310px);
+  border-radius: 50%;
+  border: 1px dashed rgba(223, 182, 110, .24);
+  box-shadow: 0 0 64px rgba(223, 182, 110, .12);
+  animation: shuffleRingSpin 14s linear infinite;
+}
+
+.deck-felt-shadow.is-looping {
+  width: calc(var(--shuffle-card-w) * 1.35);
+  height: 36px;
+  bottom: clamp(6px, 2vh, 20px);
+  animation: deckShadowSpread 1.36s cubic-bezier(.24, .82, .28, 1) infinite;
+}
+
+.deck-stack.shuffling-loop {
+  width: var(--shuffle-card-w);
+  height: var(--shuffle-card-h);
+}
+
+.deck-stack.shuffling-loop .card-back.packet-left {
+  animation: casinoRiffleLeft 1.34s cubic-bezier(.25, .82, .25, 1) infinite;
+}
+
+.deck-stack.shuffling-loop .card-back.packet-right {
+  animation: casinoRiffleRight 1.34s cubic-bezier(.25, .82, .25, 1) infinite;
+}
+
+.shuffle-orbit-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.shuffle-orbit-card {
+  width: calc(var(--shuffle-card-w) * 0.72);
+  height: calc(var(--shuffle-card-h) * 0.72);
+  inset: auto !important;
+  opacity: 0;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, .42);
+}
+
+.shuffle-orbit-card.orbit-0 { animation: shuffleFanLeft 1.36s ease-in-out infinite; }
+.shuffle-orbit-card.orbit-1 { animation: shuffleFanRight 1.36s ease-in-out .18s infinite; }
+.shuffle-orbit-card.orbit-2 { animation: shuffleFanArcTopLeft 1.36s ease-in-out .36s infinite; }
+.shuffle-orbit-card.orbit-3 { animation: shuffleFanArcTopRight 1.36s ease-in-out .54s infinite; }
+.shuffle-orbit-card.orbit-4 { animation: shuffleFanBottomLeft 1.36s ease-in-out .72s infinite; }
+.shuffle-orbit-card.orbit-5 { animation: shuffleFanBottomRight 1.36s ease-in-out .9s infinite; }
+
+.shuffle-telemetry-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(223, 182, 110, .38);
+  background: rgba(11, 20, 23, .82);
+  color: #f6d58f;
+  font: 600 .78rem 'DM Mono', monospace;
+}
+
+.shuffle-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #dfb66e;
+  box-shadow: 0 0 12px #f6d58f;
+  animation: shuffleDotPulse 1s ease-in-out infinite alternate;
+}
+
+.shuffle-page-actions {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+}
+
+.shuffle-stop-btn {
+  width: min(380px, 100%);
+  min-height: 54px;
+  padding: 14px 24px;
+  border-radius: 14px;
+  font-size: 1rem;
+  letter-spacing: .01em;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .48), 0 0 24px rgba(223, 182, 110, .34);
+  transition: transform .14s ease, box-shadow .14s ease, background-color .14s ease;
+}
+
+.shuffle-stop-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, .55), 0 0 30px rgba(246, 213, 143, .45);
+}
+
+.shuffle-waiting-footer {
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .14);
+  background: rgba(12, 22, 25, .78);
+  color: #cde0db;
+  font-size: .84rem;
+  text-align: center;
+}
+
+.shuffle-waiting-roster {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+  max-width: min(680px, 100%);
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.shuffle-roster-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  background: rgba(14, 26, 29, .78);
+  color: #c7dbd6;
+  font-size: .74rem;
+}
+
+.shuffle-roster-chip.shuffler {
+  border-color: rgba(223, 182, 110, .55);
+  background: rgba(223, 182, 110, .14);
+  color: #ffe3a6;
+}
+
+.shuffle-roster-seat {
+  color: #dfb66e;
+  font: 600 .68rem 'DM Mono', monospace;
+}
+
+@keyframes shuffleAmbientPulse {
+  from { opacity: .65; transform: scale(.96); }
+  to { opacity: 1; transform: scale(1.04); }
+}
+
+@keyframes shuffleRingSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes shuffleDotPulse {
+  from { opacity: .45; transform: scale(.86); }
+  to { opacity: 1; transform: scale(1.22); }
+}
+
+@keyframes shuffleFanLeft {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.84); }
+  25% { opacity: .88; transform: translate3d(calc(var(--shuffle-card-w) * -1.15), -14px, 16px) rotate(-18deg) scale(.98); }
+  65% { opacity: .75; transform: translate3d(calc(var(--shuffle-card-w) * -0.58), -26px, 24px) rotate(-9deg) scale(1); }
+}
+
+@keyframes shuffleFanRight {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.84); }
+  25% { opacity: .88; transform: translate3d(calc(var(--shuffle-card-w) * 1.15), -14px, 16px) rotate(18deg) scale(.98); }
+  65% { opacity: .75; transform: translate3d(calc(var(--shuffle-card-w) * 0.58), -26px, 24px) rotate(9deg) scale(1); }
+}
+
+@keyframes shuffleFanArcTopLeft {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.82); }
+  35% { opacity: .82; transform: translate3d(calc(var(--shuffle-card-w) * -0.92), -36px, 20px) rotate(-24deg) scale(.94); }
+  75% { opacity: .35; transform: translate3d(-12px, -12px, 10px) rotate(-6deg) scale(.96); }
+}
+
+@keyframes shuffleFanArcTopRight {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.82); }
+  35% { opacity: .82; transform: translate3d(calc(var(--shuffle-card-w) * 0.92), -36px, 20px) rotate(24deg) scale(.94); }
+  75% { opacity: .35; transform: translate3d(12px, -12px, 10px) rotate(6deg) scale(.96); }
+}
+
+@keyframes shuffleFanBottomLeft {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.82); }
+  35% { opacity: .72; transform: translate3d(calc(var(--shuffle-card-w) * -1.02), 18px, 12px) rotate(-14deg) scale(.92); }
+  72% { opacity: .32; transform: translate3d(-18px, 4px, 6px) rotate(-4deg) scale(.95); }
+}
+
+@keyframes shuffleFanBottomRight {
+  0%, 100% { opacity: 0; transform: translate3d(0, 0, 0) rotate(0deg) scale(.82); }
+  35% { opacity: .72; transform: translate3d(calc(var(--shuffle-card-w) * 1.02), 18px, 12px) rotate(14deg) scale(.92); }
+  72% { opacity: .32; transform: translate3d(18px, 4px, 6px) rotate(4deg) scale(.95); }
+}
+
+@media (max-width: 560px) {
+  .shuffle-page-header {
+    justify-content: center;
+  }
+
+  .shuffle-page-room-pills {
+    justify-content: center;
+  }
+
+  .shuffle-arena {
+    height: clamp(154px, 27dvh, 210px);
+    --shuffle-card-w: 74px;
+    --shuffle-card-h: 106px;
+  }
+
+  .shuffle-waiting-roster {
+    max-height: 58px;
+  }
+}
+
+@media (max-height: 600px) {
+  .shuffle-page-overlay {
+    padding-block: 10px;
+  }
+
+  .shuffle-hero-sub {
+    display: none;
+  }
+
+  .shuffle-arena {
+    height: 140px;
+    --shuffle-card-w: 68px;
+    --shuffle-card-h: 96px;
+  }
+
+  .shuffle-waiting-roster {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .room-shell.bomb-blast-active,
   .bomb-explosion-stage,
@@ -5883,7 +6258,13 @@ input:focus {
   .room-chat-panel,
   .seat-context-menu,
   .game-loader-emblem span,
-  .game-loader-bar-fill {
+  .game-loader-bar-fill,
+  .shuffle-page-felt-glow,
+  .shuffle-arena-ring,
+  .deck-felt-shadow.is-looping,
+  .deck-stack.shuffling-loop .card-back,
+  .shuffle-orbit-card,
+  .shuffle-live-dot {
     animation: none !important;
     transition: none !important;
   }

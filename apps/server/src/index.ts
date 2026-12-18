@@ -173,6 +173,8 @@ const app = new Elysia()
           message.type === 'updateRoomSettings'
           || message.type === 'setHostSpectatorMode'
           || message.type === 'startRound'
+          || message.type === 'startShuffle'
+          || message.type === 'stopShuffle'
           || message.type === 'restartRound'
           || message.type === 'renameRoom'
         ) {

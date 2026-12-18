@@ -80,7 +80,7 @@ export interface RoomListItem {
   roomId: string
   joinCode: string
   displayName: string
-  status: 'lobby' | 'inRound' | 'betweenRounds'
+  status: 'lobby' | 'shuffling' | 'inRound' | 'betweenRounds'
   onlinePlayers: number
   seatCount: number
   availableSeats: number
@@ -129,10 +129,12 @@ export interface PublicRoomState {
   roomId: string
   joinCode: string
   displayName: string
-  status: 'lobby' | 'inRound' | 'betweenRounds' | 'closed'
+  status: 'lobby' | 'shuffling' | 'inRound' | 'betweenRounds' | 'closed'
   settings: RoomSettings
   pendingSettings?: RoomSettingsPatch | null
   hostPlayerId: string
+  shufflerPlayerId?: string | null
+  shuffleStartedAt?: number | null
   topLeaderPlayerId?: string | null
   lastLoserPlayerId?: string | null
   players: PlayerSnapshot[]
