@@ -77,6 +77,9 @@ export class LeaderboardStore {
     const participantIds = new Set(players.map((player) => player.playerId))
     const placements = new Map<string, { placement: number; reason: string; points: number }>()
 
+    const isBombedRound = round.winnerReason === 'bombed' && Boolean(round.loserPlayerId && participantIds.has(round.loserPlayerId))
+    const pointsForWinner = (placement: number) => (isBombedRound ? 1 : Math.max(0, totalPlayers - placement))
+
     let nextPlacement = 1
     for (const playerId of round.autoWinnerIds) {
       if (!participantIds.has(playerId) || playerId === round.loserPlayerId || placements.has(playerId)) continue
@@ -85,7 +88,7 @@ export class LeaderboardStore {
       placements.set(playerId, {
         placement,
         reason: 'auto-win',
-        points: Math.max(0, totalPlayers - placement)
+        points: pointsForWinner(placement)
       })
     }
 
@@ -96,13 +99,14 @@ export class LeaderboardStore {
       placements.set(playerId, {
         placement,
         reason: 'finished',
-        points: Math.max(0, totalPlayers - placement)
+        points: pointsForWinner(placement)
       })
     }
 
     if (round.loserPlayerId && participantIds.has(round.loserPlayerId)) {
       const loseReason = round.winnerReason === 'bombed' || round.winnerReason === 'last-card-two' ? round.winnerReason : 'last-player'
-      placements.set(round.loserPlayerId, { placement: Math.max(1, totalPlayers), reason: loseReason, points: 0 })
+      const loserPoints = loseReason === 'bombed' ? -totalPlayers : 0
+      placements.set(round.loserPlayerId, { placement: Math.max(1, totalPlayers), reason: loseReason, points: loserPoints })
     }
 
     const insert = this.database.prepare(`
@@ -112,7 +116,8 @@ export class LeaderboardStore {
     `)
     const transaction = this.database.transaction(() => {
       for (const player of players) {
-        const result = placements.get(player.playerId) ?? { placement: Math.max(1, totalPlayers), reason: 'not-ranked', points: 0 }
+        const defaultPoints = isBombedRound && player.playerId !== round.loserPlayerId ? 1 : 0
+        const result = placements.get(player.playerId) ?? { placement: Math.max(1, totalPlayers), reason: 'not-ranked', points: defaultPoints }
         insert.run(roomId, player.playerId, player.displayName, round.roundNumber, result.placement, result.reason, result.points, now)
       }
     })

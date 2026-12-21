@@ -3133,6 +3133,10 @@ input:focus {
   white-space: nowrap;
 }
 
+.leaderboard-points.negative {
+  color: #ff8e88;
+}
+
 .leaderboard-record {
   color: #8fa6a1;
   font: 500 .72rem 'DM Mono', monospace;

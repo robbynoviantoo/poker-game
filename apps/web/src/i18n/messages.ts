@@ -513,7 +513,7 @@ export const messages = {
       bombBadge: 'BOMB!',
       bombBlastYouTitle: 'YOU GOT BOMBED!',
       bombBlastOtherTitle: (name: string) => `${name} GOT BOMBED!`,
-      bombBlastSub: (bomberName: string) => `4-of-a-kind bomb blast from ${bomberName}!`,
+      bombBlastSub: (bomberName: string) => `4-card bomb blast from ${bomberName}!`,
       dealtCardsTitle: 'ALL CARDS DEALT THIS ROUND',
       dealtCardsHint: 'Red-outlined cards indicate unplayed cards remaining when the round ended.',
       dealtCardsCountBadge: (total: number) => `${total} dealt`,

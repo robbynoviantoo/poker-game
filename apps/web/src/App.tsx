@@ -3616,7 +3616,7 @@ function Leaderboard({ rows }: { rows: LeaderboardEntry[] }) {
         <div className="leaderboard-row" key={row.playerId}>
           <b>{index === 0 && (row.points ?? 0) > 0 ? <CrownIcon /> : null}#{index + 1}</b>
           <span>{row.displayName}</span>
-          <strong className="leaderboard-points">{text.leaderboard.points(row.points ?? 0)}</strong>
+          <strong className={`leaderboard-points ${(row.points ?? 0) < 0 ? 'negative' : ''}`}>{text.leaderboard.points(row.points ?? 0)}</strong>
           <span className="leaderboard-record">{text.leaderboard.record(row.wins, row.losses)}</span>
         </div>
       ))}

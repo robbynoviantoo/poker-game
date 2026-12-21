@@ -1,4 +1,4 @@
-const ASSET_BUNDLE_VERSION = 'pokeran-assets-v1'
+const ASSET_BUNDLE_VERSION = 'pokeran-assets-v2'
 const ASSET_CACHE_NAME = ASSET_BUNDLE_VERSION
 const ASSET_READY_STORAGE_KEY = 'pokeran:assetsReadyVersion'
 const IDB_NAME = 'pokeran-assets-db'
@@ -8,7 +8,7 @@ const BACKGROUND_CONCURRENCY = 2
 const SOUNDBOARD_DISCOVERY_TIMEOUT_MS = 2500
 
 const ALL_RANKS = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A', '2'] as const
-const RUN_RANKS = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'] as const
+const RUN_RANKS = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'] as const
 const SUITS = ['spades', 'hearts', 'diamonds', 'clubs'] as const
 
 export type AssetStage = 'visuals' | 'voices' | 'audio' | 'ready'
@@ -83,6 +83,7 @@ export const CORE_VOICE_KEYS: readonly string[] = (() => {
   for (const suit of SUITS) {
     keys.push(`bomb_run_${suit}`)
   }
+  keys.push('bomb_run_mixed')
   return keys
 })()
 

@@ -788,7 +788,24 @@ test('getCardVoiceClipKey maps every playable card combination to an existing fe
       { id: `0-9-${suit}`, deckIndex: 0, rank: '9', suit, playable: true }
     ], singleTwo)!
     expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(runBomb)}.m4a`))).toBe(true)
+
+    const aceRun = evaluateCombination([
+      { id: `0-J-${suit}`, deckIndex: 0, rank: 'J', suit, playable: true },
+      { id: `0-Q-${suit}`, deckIndex: 0, rank: 'Q', suit, playable: true },
+      { id: `0-K-${suit}`, deckIndex: 0, rank: 'K', suit, playable: true },
+      { id: `0-A-${suit}`, deckIndex: 0, rank: 'A', suit, playable: true }
+    ], null)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(aceRun)}.m4a`))).toBe(true)
   }
+
+  const mixedSuitBomb = evaluateCombination([
+    { id: '0-J-spades', deckIndex: 0, rank: 'J', suit: 'spades', playable: true },
+    { id: '0-Q-hearts', deckIndex: 0, rank: 'Q', suit: 'hearts', playable: true },
+    { id: '0-K-diamonds', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true },
+    { id: '0-A-clubs', deckIndex: 0, rank: 'A', suit: 'clubs', playable: true }
+  ], singleTwo)!
+  expect(getCardVoiceClipKey(mixedSuitBomb)).toBe('bomb_run_mixed')
+  expect(existsSync(resolve(voiceDir, 'bomb_run_mixed.m4a'))).toBe(true)
 })
 
 test('hides all-offline rooms immediately, allows reconnect within grace period, and auto-closes after emptyRoomTtlMs', () => {
@@ -1719,4 +1736,78 @@ test('playSoundboardClip mixes multiple players concurrently and restarts only t
     ;(globalThis as any).window = prevWindow
     globalThis.fetch = prevFetch
   }
+})
+
+test('allows 4-different-suit J-Q-K-A straight bomb and penalizes bombed player by -n points', () => {
+  const manager = new RoomManager({ sweepIntervalMs: 0 })
+  const { room, player: host } = manager.createRoom('Host', {
+    deckCount: 1,
+    seatCount: 4,
+    idleTimeoutSeconds: 10,
+    loseOnLastCardTwo: true
+  })
+  const p2 = room.addPlayer('p2', 'P2')
+  const p3 = room.addPlayer('p3', 'P3')
+  const p4 = room.addPlayer('p4', 'P4')
+  const roster = [host, p2, p3, p4]
+
+  ;(room as any).status = 'betweenRounds'
+  ;(room as any).beginRound()
+
+  // Round 1: Host wins first (+3 pts), others finish, P4 loses normally (0 pts)
+  ;(room as any).players.get(host.playerId).hand = [{ id: 'h-4s', deckIndex: 0, rank: '4', suit: 'spades', playable: true }]
+  ;(room as any).players.get(p2.playerId).hand = [{ id: 'p2-6s', deckIndex: 0, rank: '6', suit: 'spades', playable: true }]
+  ;(room as any).players.get(p3.playerId).hand = [{ id: 'p3-8s', deckIndex: 0, rank: '8', suit: 'spades', playable: true }]
+  ;(room as any).players.get(p4.playerId).hand = [
+    { id: 'p4-9s', deckIndex: 0, rank: '9', suit: 'spades', playable: true },
+    { id: 'p4-Ks', deckIndex: 0, rank: 'K', suit: 'spades', playable: true }
+  ]
+  for (const playerId of [host.playerId, p2.playerId, p3.playerId]) {
+    const firstCard = (room as any).players.get(playerId).hand[0]
+    ;(room as any).round.activePlayerId = playerId
+    ;(room as any).round.lastPlay = null
+    ;(room as any).round.turnMode = 'lead'
+    room.play(playerId, [firstCard.id])
+    if ((room as any).round?.phase === 'inheritance') {
+      ;(room as any).resolveInheritance()
+    }
+  }
+
+  // Round 2: 4 players active -> Host plays single 2, P2 drops J-Q-K-A with 4 different suits
+  ;(room as any).beginRound()
+  ;(room as any).players.get(host.playerId).hand = [
+    { id: 'h2-2s', deckIndex: 0, rank: '2', suit: 'spades', playable: true },
+    { id: 'h2-5c', deckIndex: 0, rank: '5', suit: 'clubs', playable: true }
+  ]
+  ;(room as any).players.get(p2.playerId).hand = [
+    { id: 'p2-Js', deckIndex: 0, rank: 'J', suit: 'spades', playable: true },
+    { id: 'p2-Qh', deckIndex: 0, rank: 'Q', suit: 'hearts', playable: true },
+    { id: 'p2-Kd', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true },
+    { id: 'p2-Ac', deckIndex: 0, rank: 'A', suit: 'clubs', playable: true }
+  ]
+  ;(room as any).players.get(p3.playerId).hand = [{ id: 'p32-7h', deckIndex: 0, rank: '7', suit: 'hearts', playable: true }]
+  ;(room as any).players.get(p4.playerId).hand = [{ id: 'p42-8d', deckIndex: 0, rank: '8', suit: 'diamonds', playable: true }]
+  ;(room as any).round.activePlayerId = host.playerId
+  ;(room as any).round.lastPlay = null
+  ;(room as any).round.turnMode = 'lead'
+
+  room.play(host.playerId, ['h2-2s'])
+  expect((room as any).round.phase).toBe('bombWindow')
+  room.play(p2.playerId, ['p2-Js', 'p2-Qh', 'p2-Kd', 'p2-Ac'])
+
+  const afterBomb = (room as any).toPrivate(host.playerId).public
+  expect(afterBomb.status).toBe('betweenRounds')
+  expect(afterBomb.round.winnerReason).toBe('bombed')
+  expect(afterBomb.round.loserPlayerId).toBe(host.playerId)
+
+  const board = room.getLeaderboard() as Array<{ playerId: string; points: number }>
+  const byId = new Map(board.map((row) => [row.playerId, row.points]))
+  // Host had +3 in Round 1 and got bombed in 4-player Round 2 (-4) => cumulative -1
+  expect(byId.get(host.playerId)).toBe(-1)
+  // Everyone else in the bombed round gets +1 point each
+  expect(byId.get(p2.playerId)).toBe(3) // +2 in Round 1, +1 in Round 2
+  expect(byId.get(p3.playerId)).toBe(2) // +1 in Round 1, +1 in Round 2
+  expect(byId.get(p4.playerId)).toBe(1) //  0 in Round 1, +1 in Round 2
+  for (const player of roster) expect(byId.has(player.playerId)).toBe(true)
+  ;(room as any).clearTimers()
 })

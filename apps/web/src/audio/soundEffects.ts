@@ -596,7 +596,7 @@ export function playPassSound(): void {
   playNoiseBurst(0.045, 780, 1.8, 0.05)
 }
 
-const NATURAL_RUN_ORDER: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']
+const NATURAL_RUN_ORDER: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
 const cardVoiceBufferCache = new Map<string, AudioBuffer>()
 const cardVoiceInflight = new Map<string, Promise<AudioBuffer | null>>()
 let activeCardVoice: { source: AudioBufferSourceNode; gain: GainNode; endsAt: number } | null = null
@@ -629,7 +629,9 @@ export function getCardVoiceClipKey(combination: Combination): string | null {
 
   if (isBomb || type === 'bomb') {
     const sameRank = new Set(cards.map((c) => c.rank)).size === 1
-    return sameRank ? `bomb_four_${cards[0].rank}` : `bomb_run_${cards[0].suit}`
+    if (sameRank) return `bomb_four_${cards[0].rank}`
+    const sameSuit = new Set(cards.map((c) => c.suit)).size === 1
+    return sameSuit ? `bomb_run_${cards[0].suit}` : 'bomb_run_mixed'
   }
   if (type === 'single') {
     return `single_${cards[0].rank}_${cards[0].suit}`
@@ -729,7 +731,8 @@ const ALL_BOMB_VOICE_KEYS = [
   'bomb_four_3', 'bomb_four_4', 'bomb_four_5', 'bomb_four_6', 'bomb_four_7',
   'bomb_four_8', 'bomb_four_9', 'bomb_four_10', 'bomb_four_J', 'bomb_four_Q',
   'bomb_four_K', 'bomb_four_A', 'bomb_four_2',
-  'bomb_run_spades', 'bomb_run_hearts', 'bomb_run_diamonds', 'bomb_run_clubs'
+  'bomb_run_spades', 'bomb_run_hearts', 'bomb_run_diamonds', 'bomb_run_clubs',
+  'bomb_run_mixed'
 ] as const
 
 /** Preloads bomb voice clips during the 10s bombWindow so victims hear the bomb callout at 0ms lag. */

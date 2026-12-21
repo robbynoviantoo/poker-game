@@ -1,8 +1,24 @@
 import { type Card, type Combination, type Rank, RANKS, SUITS, type Suit } from './types.ts'
 
 const strength = new Map<Rank, number>(RANKS.map((rank, index) => [rank, RANKS.length - index]))
-const naturalRunRanks: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']
+const naturalRunRanks: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
 const suitOrder = new Map(SUITS.map((suit, index) => [suit, index]))
+const SUIT_PERMUTATIONS: readonly [Suit, Suit, Suit, Suit][] = (() => {
+  const result: [Suit, Suit, Suit, Suit][] = []
+  for (const s0 of SUITS) {
+    for (const s1 of SUITS) {
+      if (s1 === s0) continue
+      for (const s2 of SUITS) {
+        if (s2 === s0 || s2 === s1) continue
+        for (const s3 of SUITS) {
+          if (s3 === s0 || s3 === s1 || s3 === s2) continue
+          result.push([s0, s1, s2, s3])
+        }
+      }
+    }
+  }
+  return result
+})()
 
 export function rankStrength(rank: Rank): number {
   return strength.get(rank) ?? 0
@@ -35,7 +51,7 @@ export function evaluateCombination(cards: Card[], previous?: Combination | null
   const sameRank = uniqueRanks.size === 1
   const sameSuit = uniqueSuits.size === 1
   const isFourRankBomb = cards.length === 4 && sameRank && uniqueSuits.size === 4
-  const isFourRunBomb = cards.length === 4 && sameSuit && isNaturalRun(sortedRanks)
+  const isFourRunBomb = cards.length === 4 && uniqueRanks.size === 4 && isNaturalRun(sortedRanks) && (sameSuit || uniqueSuits.size === 4)
   const allowBombContext = previous === undefined || (previous !== null && previous.type === 'single' && previous.highRank === '2')
 
   if ((isFourRankBomb || isFourRunBomb) && allowBombContext) {
@@ -52,6 +68,7 @@ export function evaluateCombination(cards: Card[], previous?: Combination | null
 function isNaturalRun(ranks: Rank[]): boolean {
   if (ranks.length < 3) return false
   const indexes = ranks.map((rank) => naturalRunRanks.indexOf(rank)).sort((left, right) => left - right)
+  if (indexes[0] < 0) return false
   return indexes.every((value, index) => index === 0 || value === indexes[index - 1] + 1)
 }
 
@@ -63,40 +80,61 @@ export function canBeat(previous: Combination | null, next: Combination): boolea
   return rankStrength(next.highRank) > rankStrength(previous.highRank)
 }
 
-function getBombCardIds(playableCards: Card[]): Set<string> {
-  const result = new Set<string>()
-  const byRank = new Map<Rank, Card[]>()
-  const bySuit = new Map<Suit, Map<Rank, Card[]>>()
+function indexBombCandidates(playableCards: Card[]) {
+  const byRankSuit = new Map<Rank, Map<Suit, Card[]>>()
+  const bySuitRank = new Map<Suit, Map<Rank, Card[]>>()
 
   for (const card of playableCards) {
-    const rankGroup = byRank.get(card.rank) ?? []
-    rankGroup.push(card)
-    byRank.set(card.rank, rankGroup)
+    let rankSuits = byRankSuit.get(card.rank)
+    if (!rankSuits) {
+      rankSuits = new Map<Suit, Card[]>()
+      byRankSuit.set(card.rank, rankSuits)
+    }
+    const rankSuitGroup = rankSuits.get(card.suit) ?? []
+    rankSuitGroup.push(card)
+    rankSuits.set(card.suit, rankSuitGroup)
 
-    let suitRanks = bySuit.get(card.suit)
+    let suitRanks = bySuitRank.get(card.suit)
     if (!suitRanks) {
       suitRanks = new Map<Rank, Card[]>()
-      bySuit.set(card.suit, suitRanks)
+      bySuitRank.set(card.suit, suitRanks)
     }
     const suitRankGroup = suitRanks.get(card.rank) ?? []
     suitRankGroup.push(card)
     suitRanks.set(card.rank, suitRankGroup)
   }
 
-  for (const cards of byRank.values()) {
-    const suits = new Set(cards.map((card) => card.suit))
-    if (suits.size === 4) {
-      for (const card of cards) result.add(card.id)
+  return { byRankSuit, bySuitRank }
+}
+
+function getBombCardIds(playableCards: Card[]): Set<string> {
+  const result = new Set<string>()
+  const { byRankSuit, bySuitRank } = indexBombCandidates(playableCards)
+
+  for (const rankSuits of byRankSuit.values()) {
+    if (rankSuits.size === 4) {
+      for (const cards of rankSuits.values()) {
+        for (const card of cards) result.add(card.id)
+      }
     }
   }
 
-  for (const suitRanks of bySuit.values()) {
-    for (let start = 0; start <= naturalRunRanks.length - 4; start += 1) {
-      const window = naturalRunRanks.slice(start, start + 4)
+  for (let start = 0; start <= naturalRunRanks.length - 4; start += 1) {
+    const window = naturalRunRanks.slice(start, start + 4)
+
+    for (const suitRanks of bySuitRank.values()) {
       if (window.every((rank) => suitRanks.has(rank))) {
         for (const rank of window) {
           for (const card of suitRanks.get(rank) ?? []) result.add(card.id)
         }
+      }
+    }
+
+    for (const suitsPerm of SUIT_PERMUTATIONS) {
+      if (window.every((rank, idx) => byRankSuit.get(rank)?.has(suitsPerm[idx]))) {
+        window.forEach((rank, idx) => {
+          for (const card of byRankSuit.get(rank)?.get(suitsPerm[idx]) ?? []) result.add(card.id)
+        })
       }
     }
   }
@@ -112,33 +150,26 @@ export function hasBomb(hand: Card[]): boolean {
 /** Returns card IDs for the first valid 4-card bomb found in `hand`. */
 export function findFirstBombIds(hand: Card[]): string[] {
   const playableCards = hand.filter((card) => card.playable !== false)
-  const byRank = new Map<Rank, Map<Suit, Card>>()
-  const bySuit = new Map<Suit, Map<Rank, Card>>()
+  const { byRankSuit, bySuitRank } = indexBombCandidates(playableCards)
 
-  for (const card of playableCards) {
-    let rankSuits = byRank.get(card.rank)
-    if (!rankSuits) {
-      rankSuits = new Map<Suit, Card>()
-      byRank.set(card.rank, rankSuits)
-    }
-    if (!rankSuits.has(card.suit)) rankSuits.set(card.suit, card)
+  for (const rankSuits of byRankSuit.values()) {
     if (rankSuits.size === 4) {
-      return [...rankSuits.values()].map((item) => item.id)
+      return [...rankSuits.values()].map((cards) => cards[0].id)
     }
-
-    let suitRanks = bySuit.get(card.suit)
-    if (!suitRanks) {
-      suitRanks = new Map<Rank, Card>()
-      bySuit.set(card.suit, suitRanks)
-    }
-    if (!suitRanks.has(card.rank)) suitRanks.set(card.rank, card)
   }
 
-  for (const suitRanks of bySuit.values()) {
-    for (let start = 0; start <= naturalRunRanks.length - 4; start += 1) {
-      const window = naturalRunRanks.slice(start, start + 4)
+  for (let start = 0; start <= naturalRunRanks.length - 4; start += 1) {
+    const window = naturalRunRanks.slice(start, start + 4)
+
+    for (const suitRanks of bySuitRank.values()) {
       if (window.every((rank) => suitRanks.has(rank))) {
-        return window.map((rank) => suitRanks.get(rank)!.id)
+        return window.map((rank) => suitRanks.get(rank)![0].id)
+      }
+    }
+
+    for (const suitsPerm of SUIT_PERMUTATIONS) {
+      if (window.every((rank, idx) => byRankSuit.get(rank)?.has(suitsPerm[idx]))) {
+        return window.map((rank, idx) => byRankSuit.get(rank)!.get(suitsPerm[idx])![0].id)
       }
     }
   }
