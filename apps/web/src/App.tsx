@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNod
 import { createPortal } from 'react-dom'
 import { canBeat, evaluateCombination, findFirstBombIds, getBeatingCardIds, hasBomb, nextPlayer, sortHand, type Card, type InheritanceResult, type PlayRecord, type PrivateRoomState, type PublicRoomState, type RoomChatMessage, type RoomListItem } from '@pokeran/game'
 import { CourtCardArt, PipCardArt, type CourtRank, type PipRank } from './courtArt'
+import { ChristmasSnowfall } from './components/ChristmasSnowfall'
 import {
   getPreloadedAssetObjectUrl,
   isGameBundleCached,
@@ -104,6 +105,7 @@ type LeaderboardEntry = { playerId: string; displayName: string; rounds: number;
 type SoundboardClip = { id: string; name: string; mimeType: string; durationSeconds: number; volumePercent?: number; createdAt: number }
 type FloatingReaction = { id: string; kind: 'emote' | 'soundboard'; playerId: string; displayName: string; label: string; offsetX: number; driftX: number }
 type BombBlastState = { key: string; bomberName: string; victimName: string; isVictim: boolean; cards: Card[] }
+type FinalCardRevealState = { key: string; play: PlayRecord; playerName: string; isLastTwoLoss: boolean }
 
 const QUICK_EMOTES = ['😂', '🔥', '😎', '😱', '😭', '👏', '💣', '👑'] as const
 const SHUFFLE_LEAD_MS = 1360
@@ -140,6 +142,13 @@ export default function App() {
   const [soundVolume, setSoundVolumeState] = useState(() => getSoundVolume())
   const [bgmEnabled, setBgmEnabledState] = useState(() => isBacksoundEnabled())
   const [bgmVolume, setBgmVolumeState] = useState(() => getBacksoundVolume())
+  const [snowfallEnabled, setSnowfallEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem('pokeran:snowfall') !== '0'
+    } catch {
+      return true
+    }
+  })
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [roomSettingsOpen, setRoomSettingsOpen] = useState(false)
   const [roomMenuOpen, setRoomMenuOpen] = useState(false)
@@ -154,6 +163,7 @@ export default function App() {
   const [pendingStopShuffle, setPendingStopShuffle] = useState(false)
   const [pokerFireBurst, setPokerFireBurst] = useState<{ key: string; cards: Card[]; playerId: string; playedAt: number } | null>(null)
   const [bombBlast, setBombBlast] = useState<BombBlastState | null>(null)
+  const [finalCardReveal, setFinalCardReveal] = useState<FinalCardRevealState | null>(null)
   const [warisanNotice, setWarisanNotice] = useState<InheritanceResult | null>(null)
   const [turnSplash, setTurnSplash] = useState<{ key: string; mode: string } | null>(null)
   const [chatMessages, setChatMessages] = useState<RoomChatMessage[]>([])
@@ -289,6 +299,7 @@ export default function App() {
     setDealingState(null)
     setPokerFireBurst(null)
     setBombBlast(null)
+    setFinalCardReveal(null)
     stopActiveSoundboardClip()
     pendingSoundboardClientIdsRef.current.clear()
     setWarisanNotice(null)
@@ -778,6 +789,7 @@ export default function App() {
         setSelectedCards([])
         setPokerFireBurst(null)
         setBombBlast(null)
+        setFinalCardReveal(null)
         setWarisanNotice(null)
       } else {
         const selectableIds = new Set(room.hand.filter((card) => card.playable !== false).map((card) => card.id))
@@ -863,13 +875,15 @@ export default function App() {
           bombModalTimerRef.current = null
         }
         setRoundResultModalOpen(false)
-    setPendingStopShuffle(false)
+        setFinalCardReveal(null)
+        setPendingStopShuffle(false)
       }
       if (pub.status === 'betweenRounds' && prev.status === 'inRound') {
         if (socket?.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'getRoomLeaderboard' }))
         }
         const endedByBomb = round?.winnerReason === 'bombed'
+        const finalPlay = !endedByBomb ? (latestPlay ?? history[history.length - 1] ?? null) : null
         if (endedByBomb && !bombTriggeredThisUpdate) {
           const bombEntry = [...history].reverse().find((entry) => entry.combination.isBomb || entry.bombedPlayerId)
           const victimId = bombEntry?.bombedPlayerId ?? round?.loserPlayerId ?? ''
@@ -893,7 +907,9 @@ export default function App() {
         }
         const fanfareDelay = endedByBomb
           ? getPostCardVoiceDelay(1.9, 1.48)
-          : (hasNewPlay ? getPostCardVoiceDelay(0.88, 0.1) : 0.1)
+          : finalPlay
+            ? getPostCardVoiceDelay(1.18, 0.95)
+            : (hasNewPlay ? getPostCardVoiceDelay(0.88, 0.1) : 0.1)
         const isLoser = !selfIsTvSpectator && round?.loserPlayerId === room.playerId
         const isWinner = selfIsTvSpectator || round?.finishedOrder.includes(room.playerId) || Boolean(round?.autoWinnerIds.includes(room.playerId))
         if (!selfIsTvSpectator && (isLoser || !isWinner)) {
@@ -906,11 +922,26 @@ export default function App() {
           bombModalTimerRef.current = null
         }
         if (endedByBomb) {
+          setFinalCardReveal(null)
           bombModalTimerRef.current = window.setTimeout(() => {
             bombModalTimerRef.current = null
             setRoundResultModalOpen(true)
           }, 1950)
+        } else if (finalPlay) {
+          const finalPlayerName = pub.players.find((p) => p.playerId === finalPlay.playerId)?.displayName ?? 'Pemain'
+          setFinalCardReveal({
+            key: `${pub.roomId}:${roundNum}:${finalPlay.playedAt}`,
+            play: finalPlay,
+            playerName: finalPlayerName,
+            isLastTwoLoss: round?.winnerReason === 'last-card-two'
+          })
+          bombModalTimerRef.current = window.setTimeout(() => {
+            bombModalTimerRef.current = null
+            setFinalCardReveal(null)
+            setRoundResultModalOpen(true)
+          }, 1750)
         } else {
+          setFinalCardReveal(null)
           setRoundResultModalOpen(true)
         }
       } else if (pub.status === 'inRound' && round?.phase === 'playing' && !triggeredFreshDeal) {
@@ -1092,6 +1123,18 @@ export default function App() {
     setBgmEnabledState(nextEnabled)
   }
 
+  function toggleSnowfall() {
+    setSnowfallEnabled((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem('pokeran:snowfall', next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
+
   function changeBgmVolume(nextPercent: number) {
     setBacksoundVolume(nextPercent)
     setBgmVolumeState(nextPercent)
@@ -1192,11 +1235,13 @@ export default function App() {
             volume={soundVolume}
             bgmEnabled={bgmEnabled}
             bgmVolume={bgmVolume}
+            snowfallEnabled={snowfallEnabled}
             onToggleMuted={toggleSound}
             onToggleCardVoice={toggleCardVoice}
             onChangeVolume={changeSoundVolume}
             onToggleBgm={toggleBgm}
             onChangeBgmVolume={changeBgmVolume}
+            onToggleSnowfall={toggleSnowfall}
             onClose={() => setSettingsOpen(false)}
           />
         )}
@@ -1204,6 +1249,12 @@ export default function App() {
     )
   } else if (publicRoom && room && displayRoom) {
     const isInRound = publicRoom.status === 'inRound' && Boolean(publicRoom.round)
+    const holdRoundEndTable = Boolean(
+      publicRoom.status === 'betweenRounds'
+      && publicRoom.round
+      && !roundResultModalOpen
+      && (finalCardReveal || (publicRoom.round.winnerReason === 'bombed' && bombBlast))
+    )
 
     pageContent = (
     <>
@@ -1277,7 +1328,7 @@ export default function App() {
           onTransferHost={(targetPlayerId) => send('transferHost', { targetPlayerId })}
         />
       )}
-      {publicRoom.status === 'betweenRounds' && (
+      {publicRoom.status === 'betweenRounds' && !holdRoundEndTable && (
         <BetweenRounds
           room={publicRoom}
           isHost={isHost}
@@ -1295,7 +1346,7 @@ export default function App() {
           leaderboard={leaderboard}
         />
       )}
-      {publicRoom.status === 'inRound' && publicRoom.round && (
+      {(publicRoom.status === 'inRound' || holdRoundEndTable) && publicRoom.round && (
         <GameTable
           room={publicRoom}
           privateState={displayRoom}
@@ -1320,6 +1371,15 @@ export default function App() {
           floatingReactions={floatingReactions}
           pokerFireBurst={pokerFireBurst}
           warisanNotice={warisanNotice}
+          finalCardReveal={finalCardReveal}
+          onSkipFinalReveal={() => {
+            if (bombModalTimerRef.current !== null) {
+              window.clearTimeout(bombModalTimerRef.current)
+              bombModalTimerRef.current = null
+            }
+            setFinalCardReveal(null)
+            setRoundResultModalOpen(true)
+          }}
           soundboardClips={soundboardClips}
           clipVolumes={clipVolumes}
           mutedSoundboardIds={mutedSoundboardIds}
@@ -1478,6 +1538,7 @@ export default function App() {
           volume={soundVolume}
           bgmEnabled={bgmEnabled}
           bgmVolume={bgmVolume}
+          snowfallEnabled={snowfallEnabled}
           currentPlayerName={currentPlayer?.displayName}
           onRenamePlayer={(nextName) => send('renamePlayer', { name: nextName })}
           onToggleMuted={toggleSound}
@@ -1485,6 +1546,7 @@ export default function App() {
           onChangeVolume={changeSoundVolume}
           onToggleBgm={toggleBgm}
           onChangeBgmVolume={changeBgmVolume}
+          onToggleSnowfall={toggleSnowfall}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -1645,6 +1707,7 @@ export default function App() {
 
   return (
     <>
+      <ChristmasSnowfall enabled={snowfallEnabled} />
       {pageContent}
       {!loaderDismissed && (
         <GameLoadingOverlay
@@ -1874,6 +1937,8 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, shufflerName, o
   const loser = room.players.find((p) => p.playerId === round.loserPlayerId)
   const isSelfLoser = round.loserPlayerId === currentPlayerId
   const loserName = loser?.displayName ?? 'Pemain'
+  const finalPlay = round.lastPlay ?? round.playHistory?.[round.playHistory.length - 1] ?? null
+  const finalPlayAuthor = room.players.find((p) => p.playerId === finalPlay?.playerId)?.displayName ?? 'Pemain'
   const bombPlay = round.playHistory?.find((entry) => entry.combination.isBomb || entry.bombedPlayerId)
   const bomberName = room.players.find((p) => p.playerId === bombPlay?.playerId)?.displayName ?? 'Pemain'
   const winnerIds = [...(round.autoWinnerIds ?? []), ...(round.finishedOrder ?? [])]
@@ -1907,6 +1972,17 @@ function RoundResultModal({ room, currentPlayerId, canStartNext, shufflerName, o
         {winnerNames.length > 0 && (
           <div className="round-result-note winner modal-winners">
             <CrownIcon /> <span>{text.room.winnerRound(winnerNames.join(', '))}</span>
+          </div>
+        )}
+        {finalPlay && finalPlay.cards.length > 0 && (
+          <div className="round-final-play-box">
+            <div className="round-final-play-meta">
+              <span className="eyebrow">{text.room.finalPlaySummaryTitle}</span>
+              <strong>{text.room.finalPlayBy(finalPlayAuthor)}</strong>
+            </div>
+            <div className="round-final-play-cards">
+              {finalPlay.cards.map((card) => <CardView card={card} key={card.id} small />)}
+            </div>
           </div>
         )}
         <RoundHandsReveal room={room} currentPlayerId={currentPlayerId} compact />
@@ -2739,7 +2815,7 @@ function SeatGrid({
   )
 }
 
-function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, dealLeadMs, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, soundboardClips, clipVolumes, mutedSoundboardIds, seatChatBubbles, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onTransferHost, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; dealLeadMs: number; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; seatChatBubbles?: Record<string, RoomChatMessage>; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onTransferHost: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
+function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards, canPlay, canQueueSkip, queuedSkip, isTurn, isDealing, dealStage, dealLeadMs, inBombWindow, inInheritance, canSetorInheritance, hasPassedInheritance, canBombNow, turnSeconds, inheritanceSeconds, bombWindowSeconds, floatingReactions, pokerFireBurst, warisanNotice, finalCardReveal, onSkipFinalReveal, soundboardClips, clipVolumes, mutedSoundboardIds, seatChatBubbles, isPaused, onToggleMuteSoundboard, onPauseResume, onSendEmote, onPlaySoundboard, onChangeClipVolume, onDeleteSoundboard, onOpenSoundboardUpload, onKickPlayer, onTransferHost, onToggleQueueSkip, onClearQueuedSkip, onPlay, onPass }: { room: PublicRoomState; privateState: PrivateRoomState; isHost: boolean; selectedCards: string[]; setSelectedCards: (value: string[]) => void; canPlay: boolean; canQueueSkip: boolean; queuedSkip: boolean; isTurn: boolean; isDealing: boolean; dealStage: 'shuffling' | 'dealing'; dealLeadMs: number; inBombWindow: boolean; inInheritance: boolean; canSetorInheritance: boolean; hasPassedInheritance: boolean; canBombNow: boolean; turnSeconds: number | null; inheritanceSeconds: number | null; bombWindowSeconds: number | null; floatingReactions: FloatingReaction[]; pokerFireBurst: { key: string; cards: Card[]; playerId: string; playedAt: number } | null; warisanNotice: InheritanceResult | null; finalCardReveal: FinalCardRevealState | null; onSkipFinalReveal: () => void; soundboardClips: SoundboardClip[]; clipVolumes: Record<string, number>; mutedSoundboardIds: string[]; seatChatBubbles?: Record<string, RoomChatMessage>; isPaused: boolean; onToggleMuteSoundboard: (playerId: string) => void; onPauseResume: () => void; onSendEmote: (emote: string) => void; onPlaySoundboard: (clipId: string, clipName: string) => void; onChangeClipVolume: (clipId: string, volumePercent: number) => void; onDeleteSoundboard: (clipId: string) => void; onOpenSoundboardUpload: () => void; onKickPlayer: (playerId: string) => void; onTransferHost: (playerId: string) => void; onToggleQueueSkip: () => void; onClearQueuedSkip: () => void; onPlay: () => void; onPass: () => void }) {
   const play = room.round?.lastPlay
   const history = room.round?.playHistory ?? []
   const playerNames = useMemo(
@@ -3061,17 +3137,19 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                 </span>
               </div>
             ) : (() => {
-              const warisanBoardCards = !play && !pokerFireBurst && warisanNotice?.wonBySubmission && warisanNotice.winningCards.length > 0
+              const activePlay = finalCardReveal?.play ?? play ?? null
+              const warisanBoardCards = !activePlay && !pokerFireBurst && warisanNotice?.wonBySubmission && warisanNotice.winningCards.length > 0
                 ? warisanNotice.winningCards
                 : null
-              const boardCards = play?.cards ?? pokerFireBurst?.cards ?? warisanBoardCards ?? null
+              const boardCards = activePlay?.cards ?? pokerFireBurst?.cards ?? warisanBoardCards ?? null
               if (!boardCards) return null
-              const isBurstOnly = !play && Boolean(pokerFireBurst)
-              const isWarisanBurst = !play && !pokerFireBurst && Boolean(warisanBoardCards)
-              const boardPlayerId = play?.playerId ?? pokerFireBurst?.playerId ?? warisanNotice?.winnerPlayerId ?? ''
-              const boardPlayedAt = play?.playedAt ?? pokerFireBurst?.playedAt ?? warisanNotice?.resolvedAt ?? 0
-              const isPokerPlay = Boolean((play && !play.combination.isBomb && play.combination.highRank === '2') || isBurstOnly)
-              const isBombPlay = Boolean(play?.combination.isBomb)
+              const isBurstOnly = !activePlay && Boolean(pokerFireBurst)
+              const isWarisanBurst = !activePlay && !pokerFireBurst && Boolean(warisanBoardCards)
+              const isFinalReveal = Boolean(finalCardReveal)
+              const boardPlayerId = activePlay?.playerId ?? pokerFireBurst?.playerId ?? warisanNotice?.winnerPlayerId ?? ''
+              const boardPlayedAt = activePlay?.playedAt ?? pokerFireBurst?.playedAt ?? warisanNotice?.resolvedAt ?? 0
+              const isPokerPlay = Boolean((activePlay && !activePlay.combination.isBomb && activePlay.combination.highRank === '2') || isBurstOnly)
+              const isBombPlay = Boolean(activePlay?.combination.isBomb)
               const isSelfPlay = boardPlayerId === privateState.playerId
               const throwerIndex = room.players.findIndex((p) => p.playerId === boardPlayerId)
               const relX = room.players.length > 1 && throwerIndex >= 0
@@ -3083,7 +3161,7 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
               return (
                 <div className="board-cards-stack">
                   <div
-                    className={`played-cards ${isBombPlay ? 'bomb' : ''} ${isPokerPlay ? 'is-poker' : ''} ${isBurstOnly ? 'poker-burst' : ''} ${isWarisanBurst ? 'is-warisan-win' : ''}`}
+                    className={`played-cards ${isBombPlay ? 'bomb' : ''} ${isPokerPlay ? 'is-poker' : ''} ${isBurstOnly ? 'poker-burst' : ''} ${isWarisanBurst ? 'is-warisan-win' : ''} ${isFinalReveal ? `is-final-reveal ${finalCardReveal?.isLastTwoLoss ? 'is-last-two' : ''}` : ''}`}
                     key={`${room.round?.roundNumber ?? 0}-${boardPlayerId}-${boardCards.map((c) => c.id).join(',')}`}
                   >
                     {boardCards.map((card, index) => {
@@ -3105,6 +3183,20 @@ function GameTable({ room, privateState, isHost, selectedCards, setSelectedCards
                       )
                     })}
                   </div>
+                  {isFinalReveal && finalCardReveal && (
+                    <button
+                      type="button"
+                      className={`final-card-banner ${finalCardReveal.isLastTwoLoss ? 'is-last-two' : ''}`}
+                      onClick={onSkipFinalReveal}
+                    >
+                      <span>{finalCardReveal.isLastTwoLoss ? '⚠' : '★'}</span>
+                      <span>
+                        {finalCardReveal.isLastTwoLoss
+                          ? text.room.finalLastTwoRevealBadge(finalCardReveal.playerName)
+                          : text.room.finalCardRevealBadge(finalCardReveal.playerName)}
+                      </span>
+                    </button>
+                  )}
                   {isWarisanBurst && warisanNotice && (
                     <span className="warisan-table-pill">
                       <CrownIcon /> {text.room.warisanTableNote(warisanNotice.winnerDisplayName)}
@@ -4233,6 +4325,7 @@ function SettingsModal({
   volume,
   bgmEnabled,
   bgmVolume,
+  snowfallEnabled,
   currentPlayerName,
   onRenamePlayer,
   onToggleMuted,
@@ -4240,6 +4333,7 @@ function SettingsModal({
   onChangeVolume,
   onToggleBgm,
   onChangeBgmVolume,
+  onToggleSnowfall,
   onClose
 }: {
   muted: boolean
@@ -4247,6 +4341,7 @@ function SettingsModal({
   volume: number
   bgmEnabled: boolean
   bgmVolume: number
+  snowfallEnabled: boolean
   currentPlayerName?: string
   onRenamePlayer?: (nextName: string) => void
   onToggleMuted: () => void
@@ -4254,6 +4349,7 @@ function SettingsModal({
   onChangeVolume: (value: number) => void
   onToggleBgm: () => void
   onChangeBgmVolume: (value: number) => void
+  onToggleSnowfall: () => void
   onClose: () => void
 }) {
   const [draftName, setDraftName] = useState(currentPlayerName ?? '')
@@ -4361,6 +4457,12 @@ function SettingsModal({
                 onChange={(event) => onChangeBgmVolume(Number(event.target.value))}
               />
             </div>
+          </div>
+          <div className="settings-section">
+            <label className="checkbox settings-toggle">
+              <input type="checkbox" checked={snowfallEnabled} onChange={onToggleSnowfall} />
+              <span>{text.room.snowfallEnabledLabel}</span>
+            </label>
           </div>
           <p className="settings-device-note">{text.room.deviceSettingsNote}</p>
           <div className="modal-actions">
