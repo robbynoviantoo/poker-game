@@ -789,23 +789,14 @@ test('getCardVoiceClipKey maps every playable card combination to an existing fe
     ], singleTwo)!
     expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(runBomb)}.m4a`))).toBe(true)
 
-    const aceRun = evaluateCombination([
+    const aceRunBomb = evaluateCombination([
       { id: `0-J-${suit}`, deckIndex: 0, rank: 'J', suit, playable: true },
       { id: `0-Q-${suit}`, deckIndex: 0, rank: 'Q', suit, playable: true },
       { id: `0-K-${suit}`, deckIndex: 0, rank: 'K', suit, playable: true },
       { id: `0-A-${suit}`, deckIndex: 0, rank: 'A', suit, playable: true }
-    ], null)!
-    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(aceRun)}.m4a`))).toBe(true)
+    ], singleTwo)!
+    expect(existsSync(resolve(voiceDir, `${getCardVoiceClipKey(aceRunBomb)}.m4a`))).toBe(true)
   }
-
-  const mixedSuitBomb = evaluateCombination([
-    { id: '0-J-spades', deckIndex: 0, rank: 'J', suit: 'spades', playable: true },
-    { id: '0-Q-hearts', deckIndex: 0, rank: 'Q', suit: 'hearts', playable: true },
-    { id: '0-K-diamonds', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true },
-    { id: '0-A-clubs', deckIndex: 0, rank: 'A', suit: 'clubs', playable: true }
-  ], singleTwo)!
-  expect(getCardVoiceClipKey(mixedSuitBomb)).toBe('bomb_run_mixed')
-  expect(existsSync(resolve(voiceDir, 'bomb_run_mixed.m4a'))).toBe(true)
 })
 
 test('hides all-offline rooms immediately, allows reconnect within grace period, and auto-closes after emptyRoomTtlMs', () => {
@@ -1738,7 +1729,7 @@ test('playSoundboardClip mixes multiple players concurrently and restarts only t
   }
 })
 
-test('allows 4-different-suit J-Q-K-A straight bomb and penalizes bombed player by -n points', () => {
+test('allows same-suit J-Q-K-A straight bomb and penalizes bombed player by -n points', () => {
   const manager = new RoomManager({ sweepIntervalMs: 0 })
   const { room, player: host } = manager.createRoom('Host', {
     deckCount: 1,
@@ -1773,7 +1764,7 @@ test('allows 4-different-suit J-Q-K-A straight bomb and penalizes bombed player 
     }
   }
 
-  // Round 2: 4 players active -> Host plays single 2, P2 drops J-Q-K-A with 4 different suits
+  // Round 2: 4 players active -> Host plays single 2, P2 drops same-suit J-Q-K-A
   ;(room as any).beginRound()
   ;(room as any).players.get(host.playerId).hand = [
     { id: 'h2-2s', deckIndex: 0, rank: '2', suit: 'spades', playable: true },
@@ -1781,9 +1772,9 @@ test('allows 4-different-suit J-Q-K-A straight bomb and penalizes bombed player 
   ]
   ;(room as any).players.get(p2.playerId).hand = [
     { id: 'p2-Js', deckIndex: 0, rank: 'J', suit: 'spades', playable: true },
-    { id: 'p2-Qh', deckIndex: 0, rank: 'Q', suit: 'hearts', playable: true },
-    { id: 'p2-Kd', deckIndex: 0, rank: 'K', suit: 'diamonds', playable: true },
-    { id: 'p2-Ac', deckIndex: 0, rank: 'A', suit: 'clubs', playable: true }
+    { id: 'p2-Qs', deckIndex: 0, rank: 'Q', suit: 'spades', playable: true },
+    { id: 'p2-Ks', deckIndex: 0, rank: 'K', suit: 'spades', playable: true },
+    { id: 'p2-As', deckIndex: 0, rank: 'A', suit: 'spades', playable: true }
   ]
   ;(room as any).players.get(p3.playerId).hand = [{ id: 'p32-7h', deckIndex: 0, rank: '7', suit: 'hearts', playable: true }]
   ;(room as any).players.get(p4.playerId).hand = [{ id: 'p42-8d', deckIndex: 0, rank: '8', suit: 'diamonds', playable: true }]
@@ -1793,7 +1784,7 @@ test('allows 4-different-suit J-Q-K-A straight bomb and penalizes bombed player 
 
   room.play(host.playerId, ['h2-2s'])
   expect((room as any).round.phase).toBe('bombWindow')
-  room.play(p2.playerId, ['p2-Js', 'p2-Qh', 'p2-Kd', 'p2-Ac'])
+  room.play(p2.playerId, ['p2-Js', 'p2-Qs', 'p2-Ks', 'p2-As'])
 
   const afterBomb = (room as any).toPrivate(host.playerId).public
   expect(afterBomb.status).toBe('betweenRounds')

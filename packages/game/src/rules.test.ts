@@ -19,38 +19,48 @@ describe('game rules', () => {
     expect(threeDecks.filter((item) => item.rank === '3')).toHaveLength(4)
   })
 
-  test('requires runs to use one suit and allows Ace-high runs and 4-different-suit straight bombs', () => {
+  test('requires runs and straight bombs (including J-Q-K-A) to use one suit', () => {
     expect(evaluateCombination([card('5', 'spades'), card('6', 'spades'), card('7', 'spades')])?.type).toBe('run')
     expect(evaluateCombination([card('Q', 'spades'), card('K', 'spades'), card('A', 'spades')])?.type).toBe('run')
     expect(evaluateCombination([card('5', 'spades'), card('6', 'hearts'), card('7', 'spades')])).toBeNull()
 
     const singleTwo = evaluateCombination([card('2', 'spades')])!
-    const jqkaMixed4Suits = [card('J', 'spades'), card('Q', 'hearts'), card('K', 'diamonds'), card('A', 'clubs')]
-    expect(evaluateCombination(jqkaMixed4Suits, null)).toBeNull()
-    const jqkaBomb = evaluateCombination(jqkaMixed4Suits, singleTwo)
-    expect(jqkaBomb?.isBomb).toBe(true)
-    expect(canBeat(singleTwo, jqkaBomb!)).toBe(true)
 
+    // Same-suit J-Q-K-A is valid as a normal run and as a straight bomb
     const jqkaSameSuit = [card('J', 'hearts'), card('Q', 'hearts'), card('K', 'hearts'), card('A', 'hearts')]
     expect(evaluateCombination(jqkaSameSuit, null)?.type).toBe('run')
-    expect(evaluateCombination(jqkaSameSuit, singleTwo)?.isBomb).toBe(true)
+    const jqkaSameSuitBomb = evaluateCombination(jqkaSameSuit, singleTwo)
+    expect(jqkaSameSuitBomb?.isBomb).toBe(true)
+    expect(canBeat(singleTwo, jqkaSameSuitBomb!)).toBe(true)
+    expect(hasBomb(jqkaSameSuit)).toBe(true)
+    expect(findFirstBombIds(jqkaSameSuit)).toHaveLength(4)
+    expect([...getBeatingCardIds(jqkaSameSuit, singleTwo)]).toHaveLength(4)
 
-    // Multi-deck 2-suit pairs (e.g. 2 hearts + 2 spades) must NOT form a straight bomb
-    const twoHeartsTwoSpades = [card('J', 'hearts'), card('Q', 'hearts'), card('K', 'spades'), card('A', 'spades')]
-    expect(evaluateCombination(twoHeartsTwoSpades, singleTwo)).toBeNull()
-    expect(hasBomb(twoHeartsTwoSpades)).toBe(false)
+    // Mixed-suit J-Q-K-A (even 4 different suits) must NOT form a run or a bomb
+    const jqkaMixed4Suits = [card('J', 'spades'), card('Q', 'hearts'), card('K', 'diamonds'), card('A', 'clubs')]
+    expect(evaluateCombination(jqkaMixed4Suits, null)).toBeNull()
+    expect(evaluateCombination(jqkaMixed4Suits, singleTwo)).toBeNull()
+    expect(hasBomb(jqkaMixed4Suits)).toBe(false)
+    expect(findFirstBombIds(jqkaMixed4Suits)).toEqual([])
+    expect([...getBeatingCardIds(jqkaMixed4Suits, singleTwo)]).toEqual([])
 
-    // Three distinct suits (missing 1 suit) must NOT form a straight bomb
-    const threeSuits = [card('J', 'spades'), card('Q', 'hearts'), card('K', 'hearts'), card('A', 'clubs')]
-    expect(evaluateCombination(threeSuits, singleTwo)).toBeNull()
+    // Other 4-card runs with mixed/different suits (like 8-9-10-J or 10-J-Q-K) must NOT form a bomb
+    const eightToJackMixed = [card('8', 'hearts'), card('9', 'spades'), card('10', 'clubs'), card('J', 'diamonds')]
+    expect(evaluateCombination(eightToJackMixed, singleTwo)).toBeNull()
+    expect(hasBomb(eightToJackMixed)).toBe(false)
+    expect(evaluateCombination([card('10', 'spades'), card('J', 'hearts'), card('Q', 'diamonds'), card('K', 'clubs')], singleTwo)).toBeNull()
+
+    // Same-suit 4-card runs (like 8-9-10-J all spades) ARE valid bombs
+    expect(evaluateCombination([card('8', 'spades'), card('9', 'spades'), card('10', 'spades'), card('J', 'spades')], singleTwo)?.isBomb).toBe(true)
+
+    // 4-of-a-kind (like four 10s with 4 different suits) ARE valid bombs
+    const fourTens = [card('10', 'spades'), card('10', 'hearts'), card('10', 'diamonds'), card('10', 'clubs')]
+    expect(evaluateCombination(fourTens, singleTwo)?.isBomb).toBe(true)
+    expect(hasBomb(fourTens)).toBe(true)
 
     // Rank 2 cannot be part of runs or run bombs
-    expect(evaluateCombination([card('Q', 'spades'), card('K', 'hearts'), card('A', 'diamonds'), card('2', 'clubs')], singleTwo)).toBeNull()
+    expect(evaluateCombination([card('Q', 'spades'), card('K', 'spades'), card('A', 'spades'), card('2', 'spades')], singleTwo)).toBeNull()
     expect(evaluateCombination([card('K', 'spades'), card('A', 'spades'), card('2', 'spades')], null)).toBeNull()
-
-    expect(hasBomb(jqkaMixed4Suits)).toBe(true)
-    expect(findFirstBombIds(jqkaMixed4Suits)).toHaveLength(4)
-    expect([...getBeatingCardIds(jqkaMixed4Suits, singleTwo)]).toHaveLength(4)
   })
 
   test('evaluates standard combinations and bombs against single 2', () => {

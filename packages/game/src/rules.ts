@@ -3,22 +3,6 @@ import { type Card, type Combination, type Rank, RANKS, SUITS, type Suit } from 
 const strength = new Map<Rank, number>(RANKS.map((rank, index) => [rank, RANKS.length - index]))
 const naturalRunRanks: Rank[] = ['3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
 const suitOrder = new Map(SUITS.map((suit, index) => [suit, index]))
-const SUIT_PERMUTATIONS: readonly [Suit, Suit, Suit, Suit][] = (() => {
-  const result: [Suit, Suit, Suit, Suit][] = []
-  for (const s0 of SUITS) {
-    for (const s1 of SUITS) {
-      if (s1 === s0) continue
-      for (const s2 of SUITS) {
-        if (s2 === s0 || s2 === s1) continue
-        for (const s3 of SUITS) {
-          if (s3 === s0 || s3 === s1 || s3 === s2) continue
-          result.push([s0, s1, s2, s3])
-        }
-      }
-    }
-  }
-  return result
-})()
 
 export function rankStrength(rank: Rank): number {
   return strength.get(rank) ?? 0
@@ -51,7 +35,7 @@ export function evaluateCombination(cards: Card[], previous?: Combination | null
   const sameRank = uniqueRanks.size === 1
   const sameSuit = uniqueSuits.size === 1
   const isFourRankBomb = cards.length === 4 && sameRank && uniqueSuits.size === 4
-  const isFourRunBomb = cards.length === 4 && uniqueRanks.size === 4 && isNaturalRun(sortedRanks) && (sameSuit || uniqueSuits.size === 4)
+  const isFourRunBomb = cards.length === 4 && uniqueRanks.size === 4 && isNaturalRun(sortedRanks) && sameSuit
   const allowBombContext = previous === undefined || (previous !== null && previous.type === 'single' && previous.highRank === '2')
 
   if ((isFourRankBomb || isFourRunBomb) && allowBombContext) {
@@ -129,14 +113,6 @@ function getBombCardIds(playableCards: Card[]): Set<string> {
         }
       }
     }
-
-    for (const suitsPerm of SUIT_PERMUTATIONS) {
-      if (window.every((rank, idx) => byRankSuit.get(rank)?.has(suitsPerm[idx]))) {
-        window.forEach((rank, idx) => {
-          for (const card of byRankSuit.get(rank)?.get(suitsPerm[idx]) ?? []) result.add(card.id)
-        })
-      }
-    }
   }
 
   return result
@@ -164,12 +140,6 @@ export function findFirstBombIds(hand: Card[]): string[] {
     for (const suitRanks of bySuitRank.values()) {
       if (window.every((rank) => suitRanks.has(rank))) {
         return window.map((rank) => suitRanks.get(rank)![0].id)
-      }
-    }
-
-    for (const suitsPerm of SUIT_PERMUTATIONS) {
-      if (window.every((rank, idx) => byRankSuit.get(rank)?.has(suitsPerm[idx]))) {
-        return window.map((rank, idx) => byRankSuit.get(rank)!.get(suitsPerm[idx])![0].id)
       }
     }
   }
